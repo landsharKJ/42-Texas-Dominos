@@ -85,7 +85,10 @@ function availableBids(hand, high, opts) {
   for (let p = 30; p <= 41; p++) out.push({ kind: 'pts', pts: p });
   for (const m of [1, 2]) out.push({ kind: 'marks', marks: m });
   const dbl = hand.filter(isDbl).length;
-  if (opts.nello) for (const m of [1, 2]) out.push({ kind: 'nello', marks: m });
+  if (opts.nello) {   // the two lowest mark levels that still beat the current bid, so Nello stays an option over a Splash or Plunge
+    const levels = []; for (let m = 1; m <= 6; m++) if (42 * m > floor) levels.push(m);
+    levels.slice(0, 2).forEach(m => out.push({ kind: 'nello', marks: m }));
+  }
   if (opts.sevens) for (const m of [1, 2]) out.push({ kind: 'sevens', marks: m });
   if (opts.splash && dbl >= 3) for (const m of [2, 3]) out.push({ kind: 'splash', marks: m });
   if (opts.plunge && dbl >= 4) for (const m of [4, 5]) out.push({ kind: 'plunge', marks: m });
@@ -485,6 +488,32 @@ function partnerTrump(hand, opts) {
   if (hand.filter(isDbl).length * 1.5 > bs) bestT = { mode: 'doubles' };
   return bestT;
 }
+/* What the PARTNER of a Splash/Plunge bidder can imagine: their own hand is known; the bidder holds at least
+   `minDoubles` doubles (that is what the bid says, so it is public); everything else is random. */
+function sampleForPartner(partnerHand, partnerSeat, bidderSeat, minDoubles) {
+  const unseen = shuffle(ALL.filter(t => !partnerHand.includes(t)));
+  const dbl = unseen.filter(isDbl), k = Math.min(minDoubles, dbl.length), forced = dbl.slice(0, k);
+  const bidder = forced.concat(unseen.filter(t => !forced.includes(t)).slice(0, 7 - k));
+  const rest = unseen.filter(t => !bidder.includes(t));
+  const hs = [null, null, null, null]; hs[partnerSeat] = partnerHand.slice(); hs[bidderSeat] = bidder;
+  const others = [0, 1, 2, 3].filter(i => i !== partnerSeat && i !== bidderSeat);
+  hs[others[0]] = rest.slice(0, 7); hs[others[1]] = rest.slice(7, 14);
+  return hs;
+}
+/* Picks trump the way a thoughtful partner would: try each option in imagined deals consistent with the bid. */
+function chooseSplashTrump(partnerHand, partnerSeat, bidderSeat, minDoubles, opts, m) {
+  const scores = trumpOptions(opts).map(T => {
+    let ok = 0;
+    for (let i = 0; i < m; i++) {
+      const w = sampleForPartner(partnerHand, partnerSeat, bidderSeat, minDoubles);
+      if (simulate(w, T, partnerSeat, null, bidderSeat, 'reg').tricks[bidderSeat % 2] === 7) ok++;
+    }
+    return { T, p: ok / m };
+  });
+  let best = scores[0]; for (const s of scores) if (s.p > best.p) best = s;
+  return { T: best.T, scores: scores.sort((a, b) => b.p - a.p) };
+}
+const SPLASH_MIN_DOUBLES = { splash: 3, plunge: 4 };
 function evalRegular(hand, seat, opts, N) {
   const worlds = []; for (let i = 0; i < N; i++) worlds.push(sampleHands(hand, seat));
   return trumpOptions(opts).map(T => ({
@@ -513,26 +542,43 @@ function pSpecial(kind, hand, seat, opts, N) {
       for (const dbl of NELLO_MODES) { r = simulate(w, { mode: 'nello', dbl }, seat, partner, seat, 'nello'); if (r.tricks[seat % 2] === 0) nok[dbl]++; }
     }
     else if (kind === 'sevens') { r = simulate(w, { mode: 'sevens' }, seat, null, seat, 'sevens'); if (r.tricks[seat % 2] === 7) ok++; }
-    else { r = simulate(w, partnerTrump(w[partner], opts), partner, null, seat, 'reg'); if (r.tricks[seat % 2] === 7) ok++; }
+    else { const T = chooseSplashTrump(w[partner], partner, seat, SPLASH_MIN_DOUBLES[kind] || 3, opts, 5).T; r = simulate(w, T, partner, null, seat, 'reg'); if (r.tricks[seat % 2] === 7) ok++; }
   }
   if (kind === 'nello') return Math.max(nok.suit, nok.high, nok.low) / N;
   return ok / N;
 }
+/* Advice should not change from one ask to the next. withSeed() runs a computation with the random numbers
+   seeded from the situation itself (your hand, the bids, the contract), so the same situation always gets the same answer. */
+function withSeed(text, fn) {
+  let h = 2166136261 >>> 0; for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 16777619); }
+  let a = h >>> 0; const orig = Math.random;
+  Math.random = () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+  try { return fn(); } finally { Math.random = orig; }
+}
 /* Works out what a sensible bid is for ONE seat. It reads only that seat's own dominoes plus public information
    (the bids so far, the dealer, the house rules) -- never anyone else's hand. Both the bots and the player-facing
-   "suggested bid" use it, and a test checks that no other hand is ever touched. */
-function analyzeBid(s, seat) {
+   "suggested bid" use it; tests check that no other hand is ever read, and that swapping other hands changes nothing.
+   mode 'hint' (what a player sees) is a little braver about the all-or-nothing bids than 'bot'. */
+const BOT_THR = { marks: 0.85, nello: 0.9, sevens: 0.88, splash: 0.85, plunge: 0.85 };
+// All-or-nothing bids win you the marks if made and hand them to the other team if missed, so they only pay when you are better than even.
+// 0.75 leaves a margin for the simulations being a little optimistic. Every all-or-nothing bid gets the same bar.
+const HINT_THR = { marks: 0.75, nello: 0.75, sevens: 0.75, splash: 0.75, plunge: 0.75 };
+function analyzeBid(s, seat, mode) {
+  const hint = mode === 'hint';
   const hand = s.hands[seat];
   const avail = availableBids(hand, s.high && s.high.bid, s.opts);
   const forced = !!(s.opts.forceDealer && seat === s.dealer && s.bids.length === 3 && !s.high);
   const partnerHigh = !!(s.high && s.high.seat === (seat + 2) % 4);
+  const partnerSpecial = partnerHigh && (s.high.bid.kind === 'splash' || s.high.bid.kind === 'plunge');
   const reg = evalRegular(hand, seat, s.opts, 60);
   const cache = {};
-  const spec = k => cache[k] !== undefined ? cache[k] : (cache[k] = pSpecial(k, hand, seat, s.opts, 60));
-  // How sure a bot must be before bidding: easy to open at 30, steadily stricter as the bid climbs,
-  // and much stricter above 36 (those bids need nearly a perfect hand). Marks and specials are all-or-nothing, so stricter still.
-  const thr = b => (b.kind === 'pts' ? 0.6 + (b.pts - 30) * 0.025 + (b.pts > 36 ? 0.1 : 0)
-    : { marks: 0.85, nello: 0.9, sevens: 0.88, splash: 0.85, plunge: 0.85 }[b.kind]) + (partnerHigh ? 0.15 : 0);
+  const spec = k => cache[k] !== undefined ? cache[k] : (cache[k] = pSpecial(k, hand, seat, s.opts, (k === 'splash' || k === 'plunge') ? 50 : 60));
+  // Easy to open at 30, steadily stricter as the bid climbs, much stricter above 36. Marks and specials are all-or-nothing, so stricter still.
+  // Outbidding a partner needs a better reason -- except Nello over a partner's Splash/Plunge, which is a genuine alternative.
+  const bump = b => (partnerHigh && !(b.kind === 'nello' && partnerSpecial)) ? 0.15 : 0;
+  const thr = b => (b.kind === 'pts' ? 0.6 + (b.pts - 30) * 0.025 + (b.pts > 36 ? 0.1 : 0) : (hint ? HINT_THR : BOT_THR)[b.kind]) + bump(b);
+  const pOf = b => (b.kind === 'pts' || b.kind === 'marks') ? pRegular(reg, b).p
+    : ((!hint && (b.kind === 'splash' || b.kind === 'plunge')) ? 0 : spec(b.kind));   // bots never get near a Splash/Plunge: skip the slow part
   // honest chance of making a bid (no safety margin), and the trump that gives it
   const chance = b => {
     if (b.kind === 'pts' || b.kind === 'marks') {
@@ -543,15 +589,21 @@ function analyzeBid(s, seat) {
     }
     return { p: spec(b.kind), T: null };
   };
+  // Candidates: every points/marks bid, but for a special only its LOWEST legal level (the difficulty is the same at every level).
+  const lowestOf = {};
+  for (const b of avail) if (!['pts', 'marks'].includes(b.kind) && (!lowestOf[b.kind] || bidValue(b) < bidValue(lowestOf[b.kind]))) lowestOf[b.kind] = b;
+  const cands = avail.filter(b => ['pts', 'marks'].includes(b.kind) || lowestOf[b.kind] === b);
   let pick = null;
-  for (const b of avail.slice().sort((x, y) => bidValue(y) - bidValue(x))) {
-    const p = (b.kind === 'pts' || b.kind === 'marks') ? pRegular(reg, b).p : spec(b.kind);
-    if (p >= thr(b)) { pick = b; break; }
+  for (const b of cands.slice().sort((x, y) => bidValue(y) - bidValue(x))) {
+    if (pOf(b) >= thr(b)) { pick = b; break; }
   }
   if (!pick && forced) pick = avail.find(b => b.kind === 'pts' && b.pts === 30) || avail[0];
   const lowest = avail.slice().sort((x, y) => bidValue(x) - bidValue(y))[0] || null;
-  const out = { pick, forced, partnerHigh, lowest: lowest && Object.assign({ bid: lowest }, chance(lowest)) };
+  const out = { pick, forced, partnerHigh, partnerSpecial, lowest: lowest && Object.assign({ bid: lowest }, chance(lowest)) };
   if (pick) Object.assign(out, chance(pick));
+  if (hint) {   // so the player can see Nello / Splash / Plunge were weighed, even when they were not good enough
+    out.considered = ['nello', 'splash', 'plunge'].filter(k => lowestOf[k] && (!pick || pick.kind !== k)).map(k => ({ bid: lowestOf[k], p: spec(k) }));
+  }
   return out;
 }
 const botBid = (s, seat) => analyzeBid(s, seat).pick;
@@ -566,8 +618,42 @@ function botTrump(s, seat) {
     const dbl = NELLO_MODES.reduce((x, y) => sc[y] > sc[x] ? y : x, 'suit');
     return { mode: 'nello', dbl };
   }
-  if (b.kind === 'splash' || b.kind === 'plunge') return partnerTrump(s.hands[seat], s.opts);
+  if (b.kind === 'splash' || b.kind === 'plunge') return chooseSplashTrump(s.hands[seat], seat, s.contract.seat, SPLASH_MIN_DOUBLES[b.kind], s.opts, 6).T;
   return pRegular(evalRegular(s.hands[seat], seat, s.opts, 60), b).T;
+}
+/* Suggests trump for the seat that has to call it. Reads only that seat's own hand and the (public) contract. */
+function analyzeTrump(s, seat) {
+  const hand = s.hands[seat], c = s.contract, b = c.bid;
+  if (b.kind === 'nello') {
+    const partner = (seat + 2) % 4, sc = { suit: 0, high: 0, low: 0 }, N = 80;
+    for (let i = 0; i < N; i++) {
+      const w = sampleHands(hand, seat);
+      for (const dbl of NELLO_MODES) if (simulate(w, { mode: 'nello', dbl }, seat, partner, seat, 'nello').tricks[seat % 2] === 0) sc[dbl]++;
+    }
+    const options = NELLO_MODES.map(d => ({ T: { mode: 'nello', dbl: d }, p: sc[d] / N })).sort((x, y) => y.p - x.p);
+    return { kind: 'nello', options, best: options[0].T };
+  }
+  if (b.kind === 'splash' || b.kind === 'plunge') {   // the caller is the bidder's PARTNER: knows their own hand, and that the bidder holds enough doubles
+    const r = chooseSplashTrump(hand, seat, c.seat, SPLASH_MIN_DOUBLES[b.kind], s.opts, 80);
+    // When every choice is a long shot the ranking is mostly noise, so fall back to the standard call: the bidder is known to hold
+    // several doubles, and making doubles trump turns them into the top trumps.
+    const weak = r.scores[0].p < 0.15;
+    return { kind: b.kind, options: r.scores.slice(0, 4), best: weak ? { mode: 'doubles' } : r.T, weak, minDoubles: SPLASH_MIN_DOUBLES[b.kind] };
+  }
+  const reg = evalRegular(hand, seat, s.opts, 80);
+  const options = reg.map(({ T, arr }) => ({
+    T, p: arr.filter(x => b.kind === 'pts' ? x.p >= b.pts : x.all).length / arr.length, mean: arr.reduce((a, x) => a + x.p, 0) / arr.length
+  })).sort((x, y) => (y.p - x.p) || (y.mean - x.mean));
+  return { kind: 'reg', options, best: options[0].T };
+}
+/* The ONLY thing hint code is given: one player's own hand plus public information. Other hands do not exist in it. */
+function viewFor(s, seat) {
+  const hands = {}; hands[seat] = (s.hands[seat] || []).slice();
+  return {
+    hands, opts: s.opts, dealer: s.dealer, handNo: s.handNo, phase: s.phase, turn: s.turn,
+    bids: (s.bids || []).map(b => ({ seat: b.seat, bid: b.bid })), high: s.high, contract: s.contract,
+    trick: s.trick || [], played: s.played || []
+  };
 }
 function botPlay(s, seat) {
   const c = s.contract;
@@ -584,4 +670,4 @@ function pendingBotAction(s) {
   return null;
 }
 
-if (typeof module !== 'undefined') module.exports = { nameWith, decide, suggestPlay, explainTrick, tileName, analyzeBid, ledSuit, follows, rankIn, isTrumpTile, botBid, botTrump, seatOfId, ALL, TR, SUIT_NAMES, lo, hi, isDbl, pipsOf, countOf, suitOf, trickWinner, legalTiles, availableBids, bidValue, bidLabel, reduce, newTable, pendingBotAction, simulate, sampleHands, team, outcome, DEFAULT_OPTS };
+if (typeof module !== 'undefined') module.exports = { withSeed, analyzeTrump, viewFor, chooseSplashTrump, sampleForPartner, nameWith, decide, suggestPlay, explainTrick, tileName, analyzeBid, ledSuit, follows, rankIn, isTrumpTile, botBid, botTrump, seatOfId, ALL, TR, SUIT_NAMES, lo, hi, isDbl, pipsOf, countOf, suitOf, trickWinner, legalTiles, availableBids, bidValue, bidLabel, reduce, newTable, pendingBotAction, simulate, sampleHands, team, outcome, DEFAULT_OPTS };

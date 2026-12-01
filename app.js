@@ -270,7 +270,7 @@ function lobbyHTML(s) {
     (S.mode === 'remote' ? '<div class="row" style="margin-top:6px"><button class="btn small ghost" data-act="practice">Practice alone instead</button></div>' : '<div class="row" style="margin-top:6px"><button class="btn small ghost" data-act="exit">Leave practice</button></div>') +
     '</section><section class="card"><h2>House rules</h2>' +
     '<div class="opt"><span>Marks to win<small>A made bid scores marks for your team.</small></span><span class="seg">' + seg + '</span></div>' +
-    sw('bidHints', 'Bid suggestions', 'Shows each player a suggested bid on their turn, worked out from their own dominoes only. Players can also hide it for themselves.') +
+    sw('bidHints', 'Bid suggestions', 'Shows each player a suggested bid on their turn, and a suggested trump once they win the bid. Worked out from their own dominoes only. Players can also hide it for themselves.') +
     sw('playHints', 'Play hints and explanations', 'Suggests a domino with the reason, explains each trick in plain English, and shows count points on your dominoes. Based only on a player\u2019s own dominoes. Players can hide it for themselves.') +
     sw('forceDealer', 'Dealer must bid', 'If everyone passes, the dealer bids at least 30. Off means a redeal.') +
     sw('followMe', 'Follow me', 'Call no trump: highest end leads, doubles are high in their suit.') +
@@ -330,22 +330,23 @@ function rackHTML(s, my, sug) {
   return '<div class="rack' + (out ? ' out' : '') + '">' + (tiles || '<span style="color:#e9d9bf">No dominoes left</span>') + '</div>';
 }
 /* ---- suggested bid: worked out in this browser from your own dominoes and the bids so far, nothing else ---- */
-let hintCache = null, hintPending = null;
-const hintsAllowed = s => s.opts.bidHints !== false;      // the host's table-wide switch
-const hintsOn = () => store.get('g42-hints') !== '0';      // each player's own switch
-function getHint(s, my) {
-  const key = s.handNo + ':' + s.bids.length + ':' + my + ':' + s.hands[my].join(',');
-  if (hintCache && hintCache.key === key) return hintCache.val;
-  if (hintPending !== key) {
-    hintPending = key;
+const hintCache = {}, hintPending = {};
+function cached(kind, key, compute) {   // runs the slow analysis just after the screen has drawn, then redraws with the answer
+  const c = hintCache[kind]; if (c && c.key === key) return c.val;
+  if (hintPending[kind] !== key) {
+    hintPending[kind] = key;
     setTimeout(() => {
-      let val;
-      try { val = analyzeBid(s, my); } catch (e) { val = { error: true }; }
-      hintCache = { key, val }; hintPending = null; render();
+      let val; try { val = compute(); } catch (e) { val = { error: true }; }
+      hintCache[kind] = { key, val }; hintPending[kind] = null; render();
     }, 30);
   }
   return null;
 }
+const hintsAllowed = s => s.opts.bidHints !== false;      // the host's table-wide switch
+const hintsOn = () => store.get('g42-hints') !== '0';      // each player's own switch
+// Everything below is handed viewFor(s, my): one player's own hand plus public information. Other hands are not in it.
+const getHint = (s, my) => cached('bid', s.handNo + ':' + s.bids.length + ':' + my + ':' + s.hands[my].join(','), () => withSeed('bid|' + s.handNo + '|' + JSON.stringify(s.bids) + '|' + s.hands[my].join(','), () => analyzeBid(viewFor(s, my), my, 'hint')));
+const getTrumpHint = (s, my) => cached('trump', s.handNo + ':' + my + ':' + JSON.stringify(s.contract.bid) + ':' + s.hands[my].join(','), () => withSeed('trump|' + s.handNo + '|' + JSON.stringify(s.contract.bid) + '|' + s.hands[my].join(','), () => analyzeTrump(viewFor(s, my), my)));
 const learnAllowed = s => s.opts.playHints !== false;      // the host's table-wide switch for play hints + explanations
 const aidsOn = s => learnAllowed(s) && hintsOn();           // ...and this player's own switch
 const COUNT_TILES = ['55', '46', '05', '14', '23'];
@@ -377,24 +378,56 @@ function playWhyText(w, t, s, my) {
   }
   return '';
 }
-const pctWord = p => 'about ' + (Math.round(p * 20) * 5) + '%';
+const pctWord = p => p >= 0.975 ? 'over 95%' : p <= 0.025 ? 'under 5%' : 'about ' + (Math.round(p * 20) * 5) + '%';
+const nDoubles = n => n + (n === 1 ? ' double' : ' doubles');
+const bidName = b => b.kind === 'pts' ? '' + b.pts : bidLabel(b);
 function hintInfo(s, my) {
   if (!hintsAllowed(s)) return { html: '', sug: null, pass: false };
   if (!hintsOn()) return { html: '<div class="row" style="margin:2px 0 8px"><button class="btn small ghost" data-act="hints">Show bid suggestion</button></div>', sug: null, pass: false };
   const h = getHint(s, my);
   if (!h) return { html: '<div class="note hint">Working out a suggestion\u2026</div>', sug: null, pass: false };
   if (h.error) return { html: '', sug: null, pass: false };
+  const weighed = (h.considered || []).slice(0, 3).map(x => esc(bidLabel(x.bid)) + ' ' + pctWord(x.p)).join(', ');
   let msg;
   if (h.pick) {
     const t = h.T ? ' with ' + esc(trumpLabel(h.T)) + ' as trump' : '';
-    msg = (h.forced ? 'Everyone passed, so you must bid. ' : '') + 'Suggested bid: <b>' + esc(h.pick.kind === 'pts' ? h.pick.pts : bidLabel(h.pick)) + '</b>. In simulated deals it was made ' + pctWord(h.p) + ' of the time' + t + '.';
+    const allOrNothing = h.pick.kind !== 'pts';
+    msg = (h.forced ? 'Everyone passed, so you must bid. ' : '') + 'Suggested bid: <b>' + esc(bidName(h.pick)) + '</b>. In simulated deals it was made ' + pctWord(h.p) + ' of the time' + t + '.' +
+      (h.partnerSpecial && h.pick.kind === 'nello' ? ' Your partner bid ' + esc(bidLabel(s.high.bid)) + ', but Nello is still open to you.' : '') +
+      (allOrNothing ? ' It is all-or-nothing: miss it and the other team scores the marks.' : '') +
+      (weighed ? ' Also weighed: ' + weighed + '.' : '');
   } else {
-    msg = 'Suggested: <b>pass</b>.' + (h.lowest ? ' Even a bid of ' + esc(h.lowest.bid.kind === 'pts' ? h.lowest.bid.pts : bidLabel(h.lowest.bid)) + ' was made only ' + pctWord(h.lowest.p) + ' of the time.' : '') + (h.partnerHigh ? ' Your partner already holds the bid.' : '');
+    msg = 'Suggested: <b>pass</b>.' + (h.lowest ? ' Even a bid of ' + esc(bidName(h.lowest.bid)) + ' was made only ' + pctWord(h.lowest.p) + ' of the time.' : '') +
+      (weighed ? ' Special bids weighed: ' + weighed + ', not enough.' : '') + (h.partnerHigh ? ' Your partner already holds the bid.' : '');
   }
   return {
-    html: '<div class="note hint">' + msg + '<div class="hintfoot">Based only on your own dominoes and the bids so far. <button class="linkish" data-act="hints">Hide</button></div></div>',
+    html: '<div class="note hint">' + msg + '<div class="hintfoot">Based only on your own dominoes and the bids so far. The odds come from simulated games against simple opponents, so treat them as a best case. <button class="linkish" data-act="hints">Hide</button></div></div>',
     sug: h.pick || null, pass: !h.pick
   };
+}
+const capWord = w => w[0].toUpperCase() + w.slice(1);
+const trumpName2 = T => T.mode === 'nello' ? ({ suit: 'Own suit', high: 'Doubles high', low: 'Doubles low' })[T.dbl] : T.mode === 'suit' ? capWord(SUIT_NAMES[T.n]) : T.mode === 'doubles' ? 'Doubles' : 'Follow me';
+const sameTrump = (x, y) => x && y && x.mode === y.mode && (x.mode === 'suit' ? x.n === y.n : x.mode === 'nello' ? x.dbl === y.dbl : true);
+function trumpHintInfo(s, my) {
+  if (!hintsAllowed(s)) return { html: '', best: null };
+  if (!hintsOn()) return { html: '<div class="row" style="margin:2px 0 8px"><button class="btn small ghost" data-act="hints">Show suggestion</button></div>', best: null };
+  const t = getTrumpHint(s, my);
+  if (!t) return { html: '<div class="note hint">Working out a suggestion\u2026</div>', best: null };
+  if (t.error) return { html: '', best: null };
+  const hand = s.hands[my], b = s.contract.bid, top = t.options[0], next = t.options.slice(1, 3).map(o => esc(trumpName2(o.T).toLowerCase()) + ' ' + pctWord(o.p)).join(', ');
+  let msg = 'Suggested: <b>' + esc(trumpName2(t.best)) + '</b>. ';
+  if (t.kind === 'nello') msg += 'It made the Nello ' + pctWord(top.p) + ' of the time in simulated deals' + (next ? ' (next: ' + next + ')' : '') + '. You hold ' + nDoubles(hand.filter(isDbl).length) + '.';
+  else if (t.kind === 'splash' || t.kind === 'plunge') {
+    msg += 'Your partner holds at least ' + nDoubles(t.minDoubles) + ', since that is what the ' + esc(bidLabel(b)) + ' bid says. ';
+    msg += t.weak ? 'Every choice is a long shot (the best took every trick only ' + pctWord(top.p) + ' of the time in imagined deals), so this is the standard call: it makes your partner\u2019s doubles the top trumps.'
+      : 'Imagining deals like that, calling it took every trick ' + pctWord(top.p) + ' of the time' + (next ? ' (next: ' + next + ')' : '') + '.';
+  }
+  else {
+    const T = t.best, k = T.mode === 'suit' ? hand.filter(x => lo(x) === T.n || hi(x) === T.n).length : T.mode === 'doubles' ? hand.filter(isDbl).length : 0;
+    msg += 'Your bid of ' + esc(bidName(b)) + ' was made ' + pctWord(top.p) + ' of the time in simulated deals with it' + (next ? ' (next: ' + next + ')' : '') + '.' +
+      (T.mode === 'suit' ? ' You hold ' + k + ' of the 7 ' + SUIT_NAMES[T.n] + (hand.includes('' + T.n + T.n) ? ', including the double' : '') + '.' : T.mode === 'doubles' ? ' You hold ' + nDoubles(k) + '.' : '');
+  }
+  return { html: '<div class="note hint">' + msg + '<div class="hintfoot">Based only on your own dominoes and the bid. The odds come from simulated games against simple opponents, so treat them as a best case. <button class="linkish" data-act="hints">Hide</button></div></div>', best: t.best };
 }
 function bidButtons(s, my, sug) {
   const av = availableBids(s.hands[my], s.high && s.high.bid, s.opts);
@@ -425,20 +458,22 @@ function panelHTML(s, my, sug) {
   if (s.phase === 'trump') {
     if (c.chooser !== my) return wait(esc(seatName(s, c.chooser)) + (c.bid.kind === 'nello' ? ' is choosing how doubles count\u2026' : ' is calling trump\u2026'));
     const hand = s.hands[my];
+    const th = trumpHintInfo(s, my);
+    const sgT = (mode, n, dbl) => sameTrump(th.best, { mode, n, dbl }) ? ' suggest' : '';
     if (c.bid.kind === 'nello') {
-      const nd = (dbl, name, hint) => '<button class="chip trumpchip" data-act="trump" data-mode="nello" data-dbl="' + dbl + '">' + name + '<small>' + hint + '</small></button>';
-      return '<div class="panel card"><p class="lead">How do doubles count?</p><p>You bid ' + esc(bidLabel(c.bid)) + ' and must lose every trick. Your partner sits out. Choose before you lead.</p><div class="bidrow">' +
+      const nd = (dbl, name, hint) => '<button class="chip trumpchip' + sgT('nello', 0, dbl) + '" data-act="trump" data-mode="nello" data-dbl="' + dbl + '">' + name + '<small>' + hint + '</small></button>';
+      return '<div class="panel card"><p class="lead">How do doubles count?</p><p>You bid ' + esc(bidLabel(c.bid)) + ' and must lose every trick. Your partner sits out. Choose before you lead.</p>' + th.html + '<div class="bidrow">' +
         nd('suit', 'Own suit', 'a seventh suit, 6-6 down to 0-0') + nd('high', 'Doubles high', 'top of their own number') + nd('low', 'Doubles low', 'bottom of their own number') +
         '</div><p style="margin:0">You hold ' + hand.filter(isDbl).length + ' doubles.</p></div>';
     }
     const chips = SUIT_NAMES.map((nm, n) => {
       const k = hand.filter(t => lo(t) === n || hi(t) === n).length;
-      return '<button class="chip trumpchip" data-act="trump" data-mode="suit" data-n="' + n + '">' + nm[0].toUpperCase() + nm.slice(1) + '<small>' + k + ' in hand</small></button>';
+      return '<button class="chip trumpchip' + sgT('suit', n) + '" data-act="trump" data-mode="suit" data-n="' + n + '">' + nm[0].toUpperCase() + nm.slice(1) + '<small>' + k + ' in hand</small></button>';
     }).join('') +
-      '<button class="chip trumpchip" data-act="trump" data-mode="doubles">Doubles<small>' + hand.filter(isDbl).length + ' in hand</small></button>' +
-      (s.opts.followMe ? '<button class="chip trumpchip" data-act="trump" data-mode="none">Follow me<small>no trump</small></button>' : '');
+      '<button class="chip trumpchip' + sgT('doubles') + '" data-act="trump" data-mode="doubles">Doubles<small>' + hand.filter(isDbl).length + ' in hand</small></button>' +
+      (s.opts.followMe ? '<button class="chip trumpchip' + sgT('none') + '" data-act="trump" data-mode="none">Follow me<small>no trump</small></button>' : '');
     const partner = c.seat !== my;
-    return '<div class="panel card"><p class="lead">Call trump</p><p>' + (partner ? esc(seatName(s, c.seat)) + ' bid ' + esc(bidLabel(c.bid)) + ' and is counting on you. You call trump and lead.' : 'You won the bid at ' + esc(bidLabel(c.bid)) + '. Call trump, then lead.') + '</p><div class="bidrow">' + chips + '</div></div>';
+    return '<div class="panel card"><p class="lead">Call trump</p><p>' + (partner ? esc(seatName(s, c.seat)) + ' bid ' + esc(bidLabel(c.bid)) + ' and is counting on you. You call trump and lead.' : 'You won the bid at ' + esc(bidLabel(c.bid)) + '. Call trump, then lead.') + '</p>' + th.html + '<div class="bidrow">' + chips + '</div></div>';
   }
   if (s.phase === 'playing') {
     if (c.sitOut === my) return wait('You\u2019re sitting out this nello. Your partner plays alone.');
@@ -536,7 +571,7 @@ function gameHTML(s) {
   const mini = '<div class="minibar"><span><span class="dot t' + me + '"></span>Us<b>' + s.marks[me] + '</b></span><span><span class="dot t' + (1 - me) + '"></span>Them<b>' + s.marks[1 - me] + '</b></span><span class="tg">First to ' + s.opts.marksToWin + '</span></div>';
   let sug = null;
   if (my >= 0 && aidsOn(s) && s.phase === 'playing' && !s.pending && s.turn === my && !(s.contract && s.contract.sitOut === my)) {
-    try { sug = suggestPlay(s, my); } catch (e) { sug = null; }
+    try { sug = suggestPlay(viewFor(s, my), my); } catch (e) { sug = null; }
   }
   return '<div class="wrap"><div>' + mini + board + meBar + rackHTML(s, my, sug) + panelHTML(s, my, sug) + '</div>' + sideHTML(s, base) + '</div>';
 }
