@@ -359,6 +359,8 @@ html[data-rail="graphite"]{--wood:#3b3c42;--wood-hi:#585a63;--back:#6e7079;--bac
     <li><b>Doubles</b> as trump: all seven doubles form the trump suit, 6-6 highest.</li>
     <li><b>Follow me</b>: no trump. The higher end of the led domino sets the suit, and both ends can follow it.</li>
   </ul>
+  <h3>Shoot the Moon (the other game)</h3>
+  <p>The host picks <b>Texas 42</b> or <b>Shoot the Moon</b> in the lobby before the deal. Moon uses the same 28 dominoes, the same suits, following and trump rules, and the same partnerships, but there are no count dominoes and no marks. Every trick is worth 1 point. Everyone bids once: <b>4, 5, 6 or 7 tricks</b>, or <b>Shoot the moon</b> (all 7 tricks, worth 21 points). The winning bidder calls trump (a number, doubles, or no trump) and leads. If the bidding team takes at least as many tricks as it bid, it scores the tricks it won; if not, it <b>loses the bid</b> (4 to 7 points, or 21). The other team always scores its tricks. Scores can go below zero. First team to 21 wins (the host can change this to 11 or 31). If both teams pass the target on the same hand, the bidding team wins. All 7 tricks are always played. Nello, Splash, Plunge and Sevens are 42-only.</p>
   <h3>Colors</h3>
   <p>The <b>Colors</b> button changes how the table looks for you only: domino color, colored pips (each number gets its own color), table color, the color of the rail around the table and your rack, and a high-contrast mode with bold outlines and shapes as well as colors for the two teams. Nobody else sees your choices.</p>
   <h3>Learning aids</h3>
@@ -444,13 +446,17 @@ function legalTiles(hand, trick, tr) {
 const suitOf = ledSuit;
 
 /* ---- bids ---- */
-const bidValue = b => b.kind === 'pts' ? b.pts : b.marks * 42;
+const bidValue = b => b.kind === 'pts' ? b.pts : b.kind === 'tricks' ? b.n : b.kind === 'shoot' ? 21 : b.marks * 42;   // Moon: tricks 4-7, or the moon (21)
+const isMoon = o => !!o && o.game === 'moon';
+const moonNeed = b => b.kind === 'shoot' ? 7 : b.n;           // tricks a Moon bid promises
 const bidMarks = b => b.kind === 'pts' ? 1 : b.marks;
-const sameBid = (x, y) => x && y && x.kind === y.kind && x.pts === y.pts && x.marks === y.marks;
+const sameBid = (x, y) => x && y && x.kind === y.kind && x.pts === y.pts && x.marks === y.marks && x.n === y.n;
 function bidLabel(b) {
   const m = n => n + (n === 1 ? ' mark' : ' marks');
   switch (b.kind) {
     case 'pts': return '' + b.pts;
+    case 'tricks': return b.n + ' tricks';
+    case 'shoot': return 'Shoot the moon';
     case 'marks': return m(b.marks);
     case 'nello': return 'Nello, ' + m(b.marks);
     case 'sevens': return 'Sevens, ' + m(b.marks);
@@ -460,6 +466,11 @@ function bidLabel(b) {
   return '?';
 }
 function availableBids(hand, high, opts) {
+  if (isMoon(opts)) {
+    const fl = high ? bidValue(high) : 3, o = [4, 5, 6, 7].map(n => ({ kind: 'tricks', n }));
+    o.push({ kind: 'shoot' });
+    return o.filter(b => bidValue(b) > fl);
+  }
   const floor = high ? bidValue(high) : 29;
   const out = [];
   for (let p = 30; p <= 41; p++) out.push({ kind: 'pts', pts: p });
@@ -486,14 +497,14 @@ function trumpLabel(tr) {
 }
 
 /* ---- table state ---- */
-const DEFAULT_OPTS = { marksToWin: 7, bidHints: true, playHints: true, forceDealer: true, nello: true, splash: true, plunge: true, followMe: true, sevens: true };
+const DEFAULT_OPTS = { game: '42', moonTarget: 21, marksToWin: 7, bidHints: true, playHints: true, forceDealer: true, nello: true, splash: true, plunge: true, followMe: true, sevens: true };
 function newTable(hostId) {
   return {
     v: 0, phase: 'lobby', hostId, opts: Object.assign({}, DEFAULT_OPTS),
     seats: [0, 1, 2, 3].map(() => ({ id: null, name: '', bot: false })),
     marks: [0, 0], handNo: 0, dealer: 0, turn: 0, hands: {}, bids: [], high: null,
     contract: null, trick: [], trickNo: 0, pending: false, trickWinner: -1, trickPts: 0,
-    points: [0, 0], tricks: [0, 0], played: [], taken: [], lastTrick: null, result: null, log: []
+    points: [0, 0], tricks: [0, 0], played: [], taken: [], lastTrick: null, result: null, winner: null, log: []
   };
 }
 const seatName = (s, i) => (s.seats[i] && s.seats[i].name) || ('Seat ' + (i + 1));
@@ -598,7 +609,11 @@ function reduce(state, action, actor) {
     case 'opts': {
       need(isHost && s.phase === 'lobby', 'Only the host can change rules');
       const o = action.opts || {};
-      for (const k of Object.keys(DEFAULT_OPTS)) if (k in o) s.opts[k] = k === 'marksToWin' ? Math.max(1, Math.min(10, o[k] | 0)) : !!o[k];
+      for (const k of Object.keys(DEFAULT_OPTS)) if (k in o) {
+        if (k === 'game') { need(o[k] === '42' || o[k] === 'moon', 'Unknown game'); s.opts.game = o[k]; }
+        else if (k === 'moonTarget') s.opts.moonTarget = [11, 21, 31].includes(o[k] | 0) ? o[k] | 0 : 21;
+        else s.opts[k] = k === 'marksToWin' ? Math.max(1, Math.min(10, o[k] | 0)) : !!o[k];
+      }
       break;
     }
     case 'takeHost': {
@@ -607,14 +622,14 @@ function reduce(state, action, actor) {
     }
     case 'toLobby': {
       need(isHost, 'Only the host can do that');
-      s.phase = 'lobby'; s.marks = [0, 0]; s.handNo = 0; s.contract = null; s.result = null; s.trick = []; s.hands = {};
+      s.phase = 'lobby'; s.marks = [0, 0]; s.handNo = 0; s.contract = null; s.result = null; s.winner = null; s.trick = []; s.hands = {};
       break;
     }
     case 'start': {
       need(isHost && (s.phase === 'lobby' || s.phase === 'gameover'), 'Only the host can start');
       need(s.seats.some(p => p.id && !p.bot), 'Need at least one person seated');
       s.seats = s.seats.map((p, i) => p.id ? p : { id: 'bot' + i, name: BOT_NAMES[i], bot: true });
-      s.marks = [0, 0]; s.handNo = 0; s.log = [];
+      s.marks = [0, 0]; s.handNo = 0; s.log = []; s.winner = null;
       s.dealer = Math.floor(Math.random() * 4);
       startHand(s);
       break;
@@ -651,7 +666,7 @@ function reduce(state, action, actor) {
         startPlay(s, action.seat);
         break;
       }
-      const ok = t && ((t.mode === 'suit' && Number.isInteger(t.n) && t.n >= 0 && t.n <= 6) || t.mode === 'doubles' || (t.mode === 'none' && s.opts.followMe));
+      const ok = t && ((t.mode === 'suit' && Number.isInteger(t.n) && t.n >= 0 && t.n <= 6) || t.mode === 'doubles' || (t.mode === 'none' && (s.opts.followMe || isMoon(s.opts))));
       need(ok, 'Invalid trump');
       s.contract.trump = t.mode === 'suit' ? { mode: 'suit', n: t.n } : { mode: t.mode };
       say(s, seatName(s, action.seat) + ' calls ' + trumpLabel(s.contract.trump) + '.');
@@ -671,7 +686,7 @@ function reduce(state, action, actor) {
       const active = s.contract.sitOut == null ? 4 : 3;
       if (s.trick.length === active) {
         const w = trickWinner(s.trick, tr);
-        const pts = 1 + s.trick.reduce((a, p) => a + countOf(p.tile), 0);
+        const pts = isMoon(s.opts) ? 1 : 1 + s.trick.reduce((a, p) => a + countOf(p.tile), 0);
         s.pending = true; s.trickWinner = w; s.trickPts = pts;
         s.points[team(w)] += pts; s.tricks[team(w)]++;
         say(s, seatName(s, w) + ' takes the trick (+' + pts + ').');
@@ -685,6 +700,21 @@ function reduce(state, action, actor) {
       s.lastTrick = { plays: s.trick, winner: w, pts: s.trickPts };
       s.taken = (s.taken || []).concat([{ plays: s.trick, winner: w, pts: s.trickPts }]);   // the hand's trick history, shown on the score card
       s.trick = []; s.pending = false;
+      if (isMoon(s.opts)) {   // Moon: every trick is played; bidders score their tricks if they made the bid, lose the bid if not; the others score their tricks
+        if (s.tricks[0] + s.tricks[1] < 7) { s.trickNo++; s.turn = w; break; }
+        s.taken = [];
+        const c = s.contract, dt = team(c.seat), ot = 1 - dt, made = s.tricks[dt] >= moonNeed(c.bid);
+        const delta = [0, 0];
+        delta[dt] = made ? (c.bid.kind === 'shoot' ? 21 : s.tricks[dt]) : -bidValue(c.bid);
+        delta[ot] = s.tricks[ot];
+        s.marks[0] += delta[0]; s.marks[1] += delta[1];
+        const T = s.opts.moonTarget || 21, hit = [s.marks[0] >= T, s.marks[1] >= T];
+        const winner = hit[0] && hit[1] ? dt : hit[0] ? 0 : hit[1] ? 1 : null;
+        s.result = { moon: true, played: 7, made, declarer: c.seat, bid: c.bid, trump: c.trump, team: dt, delta, points: s.tricks.slice(), tricks: s.tricks.slice(), winner };
+        say(s, seatName(s, c.seat) + (made ? ' makes ' : ' is set on ') + bidLabel(c.bid) + '. Scores: team 1 ' + (delta[0] >= 0 ? '+' : '') + delta[0] + ', team 2 ' + (delta[1] >= 0 ? '+' : '') + delta[1] + '.');
+        if (winner != null) { s.winner = winner; s.phase = 'gameover'; } else s.phase = 'handover';
+        break;
+      }
       const o = outcome(s);
       if (o.done) {
         s.taken = [];   // hand over: the history goes away
@@ -693,6 +723,7 @@ function reduce(state, action, actor) {
         s.result = { played: s.tricks[0] + s.tricks[1], made: o.made, declarer: c.seat, bid: c.bid, trump: c.trump, team: wt, marks: m, points: s.points.slice(), tricks: s.tricks.slice() };
         say(s, seatName(s, c.seat) + (o.made ? ' makes ' : ' is set on ') + bidLabel(c.bid) + '. Team ' + (wt + 1) + ' +' + m + '.');
         s.phase = s.marks[wt] >= s.opts.marksToWin ? 'gameover' : 'handover';
+        if (s.phase === 'gameover') { s.winner = wt; s.result.winner = wt; }
       } else { s.trickNo++; s.turn = w; }
       break;
     }
@@ -725,6 +756,7 @@ function currentWinner(trick, tr) { const w = trickWinner(trick, tr); return tri
 function decide(c) {
   const { hand, trick, tr, seat, declarer, kind, played, active } = c;
   const legal = legalTiles(hand, trick, tr);
+  const cnt = t => kind === 'moon' ? 0 : countOf(t);   // Moon has no count dominoes
   const pick = (t, w) => ({ t, w });
   if (legal.length === 1) return pick(legal[0], 'only');
   const myTeam = seat % 2, attacking = myTeam === declarer % 2;
@@ -747,7 +779,7 @@ function decide(c) {
   const seen = new Set(hand);
   played.forEach(t => seen.add(t)); trick.forEach(p => seen.add(p.tile));
   const unseen = ALL.filter(t => !seen.has(t));
-  const dump = t => -(countOf(t) * 100 + powerOf(t, tr));
+  const dump = t => -(cnt(t) * 100 + powerOf(t, tr));
   if (!trick.length) {
     if ((tr.mode === 'suit' || tr.mode === 'doubles') && attacking) {
       const trumps = hand.filter(t => isTrumpTile(t, tr));
@@ -758,16 +790,16 @@ function decide(c) {
       }
     }
     const bosses = legal.filter(t => !isTrumpTile(t, tr) && isBossLead(t, unseen, tr));
-    if (bosses.length) return pick(best(bosses, t => countOf(t) * 10 + powerOf(t, tr) / 10), 'lead-boss');
+    if (bosses.length) return pick(best(bosses, t => cnt(t) * 10 + powerOf(t, tr) / 10), 'lead-boss');
     const tb = legal.filter(t => isBossLead(t, unseen, tr));
-    if (tb.length && attacking) return pick(best(tb, t => countOf(t)), 'lead-boss-trump');
+    if (tb.length && attacking) return pick(best(tb, t => cnt(t)), 'lead-boss-trump');
     return pick(best(legal, dump), 'lead-low');
   }
   const cur = currentWinner(trick, tr);
   if (cur.seat % 2 === myTeam) {
     const last = trick.length === active - 1;
     const safe = last || !unseen.some(u => trickWinner(trick.concat([{ seat: -1, tile: u }]), tr) === -1);
-    return safe ? pick(best(legal, t => countOf(t) * 100 - powerOf(t, tr)), last ? 'feed-last' : 'feed-safe') : pick(best(legal, dump), 'partner-dump');
+    return safe ? pick(best(legal, t => cnt(t) * 100 - powerOf(t, tr)), last ? 'feed-last' : 'feed-safe') : pick(best(legal, dump), 'partner-dump');
   }
   const winners = legal.filter(t => trickWinner(trick.concat([{ seat, tile: t }]), tr) === seat);
   if (winners.length) return pick(best(winners, t => -powerOf(t, tr)), 'cheapest-win');
@@ -782,7 +814,7 @@ function suggestPlay(s, seat) {
   const c = s.contract;
   return decide({
     hand: s.hands[seat], trick: s.trick, tr: c.trump, seat, declarer: c.seat,
-    kind: c.bid.kind === 'nello' ? 'nello' : 'reg', played: new Set(s.played), active: c.sitOut == null ? 4 : 3
+    kind: c.bid.kind === 'nello' ? 'nello' : isMoon(s.opts) ? 'moon' : 'reg', played: new Set(s.played), active: c.sitOut == null ? 4 : 3
   });
 }
 
@@ -792,7 +824,7 @@ function explainTrick(plays, tr, nm, bid) {
   const lead = plays[0], led = ledSuit(lead.tile, tr), cnt = plays.filter(p => countOf(p.tile) > 0);
   const F = (led !== TR && led !== 7) ? led : undefined;                 // the suit being played
   const N = t => nameWith(t, isTrumpTile(t, tr) && tr.mode === 'suit' ? tr.n : F);   // trumps are named from the trump number
-  const nelloOrPts = bid && bid.kind === 'nello' ? 'nello' : 'pts';
+  const nelloOrPts = bid && (bid.kind === 'nello' || bid.kind === 'tricks' || bid.kind === 'shoot') ? 'nello' : 'pts';   // no points line for nello or Moon
   if (tr.mode === 'sevens') {
     out.push('Sevens has no suits. The domino whose spots add closest to 7 wins, and a tie goes to whoever played first.');
     out.push(plays.map(p => nm(p.seat) + ' played ' + N(p.tile) + ' (total ' + pipsOf(p.tile) + ', ' + sevenDist(p.tile) + ' away)').join('; ') + '.');
@@ -943,7 +975,37 @@ const BOT_THR = { marks: 0.85, nello: 0.9, sevens: 0.88, splash: 0.85, plunge: 0
 // All-or-nothing bids win you the marks if made and hand them to the other team if missed, so they only pay when you are better than even.
 // 0.75 leaves a margin for the simulations being a little optimistic. Every all-or-nothing bid gets the same bar.
 const HINT_THR = { marks: 0.75, nello: 0.75, sevens: 0.75, splash: 0.75, plunge: 0.75 };
+/* ---- Shoot the Moon: bids are tricks, so everything is "how many tricks does my side take?" ---- */
+function evalMoon(hand, seat, N) {
+  const worlds = []; for (let i = 0; i < N; i++) worlds.push(sampleHands(hand, seat));
+  return trumpOptions({ followMe: true }).map(T => ({ T, arr: worlds.map(w => simulate(w, T, seat, null, seat, 'moon').tricks[seat % 2]) }));
+}
+const MOON_THR = { 4: 0.6, 5: 0.66, 6: 0.74, 7: 0.8 };
+function moonChance(res, b) {
+  const need = moonNeed(b); let bp = -1, bT = null, bm = 0;
+  for (const { T, arr } of res) {
+    const p = arr.filter(x => x >= need).length / arr.length, m = arr.reduce((a, x) => a + x, 0) / arr.length;
+    if (p > bp || (p === bp && m > bm)) { bp = p; bT = T; bm = m; }
+  }
+  return { p: bp, T: bT };
+}
+function analyzeMoonBid(s, seat, mode) {
+  const hint = mode === 'hint', hand = s.hands[seat];
+  const avail = availableBids(hand, s.high && s.high.bid, s.opts);
+  const forced = !!(s.opts.forceDealer && seat === s.dealer && s.bids.length === 3 && !s.high);
+  const partnerHigh = !!(s.high && s.high.seat === (seat + 2) % 4);
+  const res = evalMoon(hand, seat, 60);
+  const thr = b => (b.kind === 'shoot' ? (hint ? 0.75 : 0.88) : MOON_THR[b.n]) + (partnerHigh ? 0.12 : 0);
+  let pick = null;
+  for (const b of avail.slice().sort((x, y) => bidValue(y) - bidValue(x))) if (moonChance(res, b).p >= thr(b)) { pick = b; break; }
+  if (!pick && forced) pick = avail[0];
+  const lowest = avail[0] || null;
+  const out = { pick, forced, partnerHigh, partnerSpecial: false, moon: true, lowest: lowest && Object.assign({ bid: lowest }, moonChance(res, lowest)), considered: [] };
+  if (pick) Object.assign(out, moonChance(res, pick));
+  return out;
+}
 function analyzeBid(s, seat, mode) {
+  if (isMoon(s.opts)) return analyzeMoonBid(s, seat, mode);
   const hint = mode === 'hint';
   const hand = s.hands[seat];
   const avail = availableBids(hand, s.high && s.high.bid, s.opts);
@@ -989,6 +1051,7 @@ function analyzeBid(s, seat, mode) {
 const botBid = (s, seat) => analyzeBid(s, seat).pick;
 function botTrump(s, seat) {
   const b = s.contract.bid;
+  if (isMoon(s.opts)) return moonChance(evalMoon(s.hands[seat], seat, 60), b).T;
   if (b.kind === 'nello') {
     const hand = s.hands[seat], partner = (seat + 2) % 4, sc = { suit: 0, high: 0, low: 0 };
     for (let i = 0; i < 60; i++) {
@@ -1004,6 +1067,11 @@ function botTrump(s, seat) {
 /* Suggests trump for the seat that has to call it. Reads only that seat's own hand and the (public) contract. */
 function analyzeTrump(s, seat) {
   const hand = s.hands[seat], c = s.contract, b = c.bid;
+  if (isMoon(s.opts)) {
+    const need = moonNeed(b);
+    const options = evalMoon(hand, seat, 80).map(({ T, arr }) => ({ T, p: arr.filter(x => x >= need).length / arr.length, mean: arr.reduce((a, x) => a + x, 0) / arr.length })).sort((x, y) => (y.p - x.p) || (y.mean - x.mean));
+    return { kind: 'reg', options, best: options[0].T };
+  }
   if (b.kind === 'nello') {
     const partner = (seat + 2) % 4, sc = { suit: 0, high: 0, low: 0 }, N = 80;
     for (let i = 0; i < N; i++) {
@@ -1039,7 +1107,7 @@ function botPlay(s, seat) {
   const c = s.contract;
   return pickTile({
     hand: s.hands[seat], trick: s.trick, tr: c.trump, seat, declarer: c.seat,
-    kind: c.bid.kind === 'nello' ? 'nello' : 'reg', played: new Set(s.played), active: c.sitOut == null ? 4 : 3
+    kind: c.bid.kind === 'nello' ? 'nello' : isMoon(s.opts) ? 'moon' : 'reg', played: new Set(s.played), active: c.sitOut == null ? 4 : 3
   });
 }
 function pendingBotAction(s) {
@@ -1050,7 +1118,7 @@ function pendingBotAction(s) {
   return null;
 }
 
-if (typeof module !== 'undefined') module.exports = { withSeed, analyzeTrump, viewFor, chooseSplashTrump, sampleForPartner, nameWith, decide, suggestPlay, explainTrick, tileName, analyzeBid, ledSuit, follows, rankIn, isTrumpTile, botBid, botTrump, seatOfId, ALL, TR, SUIT_NAMES, lo, hi, isDbl, pipsOf, countOf, suitOf, trickWinner, legalTiles, availableBids, bidValue, bidLabel, reduce, newTable, pendingBotAction, simulate, sampleHands, team, outcome, DEFAULT_OPTS };
+if (typeof module !== 'undefined') module.exports = { withSeed, analyzeTrump, viewFor, chooseSplashTrump, sampleForPartner, nameWith, decide, suggestPlay, explainTrick, tileName, analyzeBid, ledSuit, follows, rankIn, isTrumpTile, botBid, botTrump, seatOfId, ALL, TR, SUIT_NAMES, lo, hi, isDbl, pipsOf, countOf, suitOf, trickWinner, legalTiles, availableBids, bidValue, bidLabel, reduce, newTable, pendingBotAction, simulate, sampleHands, team, outcome, DEFAULT_OPTS, isMoon, moonNeed };
 
 </script>
 <script>
@@ -1110,7 +1178,7 @@ function tallySVG(n) {
 /* ---------- shared table connection ----------
    Tries a WebSocket first. If that fails to hold, falls back to plain HTTP (event stream down, POST up),
    which works through nearly every network. Either way, a silent failure is turned into a visible message. */
-const BUILD = '1.2.0';
+const BUILD = '1.3.0';
 let tp = new URLSearchParams(location.search).get('tp') === 'sse' ? 'sse' : 'ws';
 let es = null, wsFails = 0, lastRx = Date.now(), lastIssue = '';
 const qs = () => 'id=' + encodeURIComponent(S.realId) + '&pw=' + encodeURIComponent(store.get('g42-pw') || '');
@@ -1250,6 +1318,8 @@ const hostSeatIdx = s => (s.hostSeat != null ? s.hostSeat : s.seats.findIndex(p 
 function teamLabel(s, t, base) { return t === team(base) ? 'Us' : 'Them'; }
 function memberNames(s, t) { return [t, t + 2].map(i => esc(seatName(s, i))).join(' & '); }
 function trumpName(tr) { return trumpLabel(tr); }
+const moonOn = s => !!s && isMoon(s.opts);
+const gameName = s => moonOn(s) ? 'Shoot the Moon' : '42 with friends';
 const suitWord = (sv) => sv === TR ? 'trump' : sv === 7 ? 'doubles' : SUIT_NAMES[sv];
 
 function update() {
@@ -1259,7 +1329,9 @@ function update() {
   const myTurn = s && my >= 0 && ((s.phase === 'bidding' && s.turn === my) || (s.phase === 'trump' && s.contract.chooser === my) || (s.phase === 'playing' && !s.pending && s.turn === my));
   const foot = document.getElementById('foot');
   if (foot) foot.textContent = 'Build ' + BUILD + '. ' + (S.mode === 'local' ? 'Practice game, nothing is sent to the server.' : (wsOpen ? 'Connected by ' + (tp === 'sse' ? 'plain HTTP' : 'websocket') + '.' : 'Not connected' + (lastIssue ? ': ' + lastIssue + '.' : '.')));
-  document.title = (myTurn ? '\u25CF Your turn \u2013 ' : '') + '42 with friends';
+  document.title = (myTurn ? '\u25CF Your turn \u2013 ' : '') + gameName(s);
+  const bs = document.querySelector('.brand-sub'), bn = document.querySelector('.brand-num');
+  if (bs && bn) { bs.textContent = moonOn(s) ? 'Shoot the Moon' : 'Texas dominoes'; bn.textContent = moonOn(s) ? '\u263E' : '42'; }
   drive();
 }
 
@@ -1272,7 +1344,7 @@ function render() {
   }
   if (S.mode === 'remote' && !s) {
     $app.innerHTML = '<div class="card empty"><h1>The table is empty</h1><p>Open it and you become the host: you choose the rules and deal. Then ask your friends to open this same link and take a seat.</p>' +
-      '<div class="row" style="justify-content:center"><button class="btn primary" data-act="open">Open the table</button><button class="btn" data-act="practice">Practice against bots</button></div></div>';
+      '<div class="row" style="justify-content:center"><button class="btn primary" data-act="open">Open the table</button><button class="btn" data-act="practice">Practice 42 against bots</button><button class="btn" data-act="practice" data-game="moon">Practice Shoot the Moon</button></div></div>';
     return;
   }
   if (S.mode === 'password') {
@@ -1281,7 +1353,7 @@ function render() {
     return;
   }
   if (S.mode === 'offline') {
-    $app.innerHTML = '<div class="card empty"><h1>Waking the table\u2026</h1><p>' + (waking ? 'The server sleeps when nobody has played for a while, and takes up to a minute to wake. This page will connect on its own.' : 'Connecting\u2026') + '</p><button class="btn" data-act="practice">Practice against bots while you wait</button></div>';
+    $app.innerHTML = '<div class="card empty"><h1>Waking the table\u2026</h1><p>' + (waking ? 'The server sleeps when nobody has played for a while, and takes up to a minute to wake. This page will connect on its own.' : 'Connecting\u2026') + '</p><div class="row" style="justify-content:center"><button class="btn" data-act="practice">Practice 42 while you wait</button><button class="btn" data-act="practice" data-game="moon">Practice Shoot the Moon</button></div></div>';
     return;
   }
   if (s.phase === 'lobby') { $app.innerHTML = lobbyHTML(s); setStatus(s); return; }
@@ -1316,6 +1388,9 @@ function lobbyHTML(s) {
   const sw = (k, label, hint) => '<label class="opt"><span>' + label + '<small>' + hint + '</small></span><input class="switch" type="checkbox" data-act="opt" data-key="' + k + '"' + (o[k] ? ' checked' : '') + dis + '></label>';
   const seg = [3, 5, 7, 10].map(n => '<button data-act="marks" data-n="' + n + '" aria-pressed="' + (o.marksToWin === n) + '"' + dis + '>' + n + '</button>').join('');
   const humans = s.seats.filter(p => p.id && !p.bot).length;
+  const moon = moonOn(s);
+  const gameSeg = '<span class="seg">' + [['42', 'Texas 42'], ['moon', 'Shoot the Moon']].map(g => '<button data-act="game" data-g="' + g[0] + '" aria-pressed="' + ((o.game || '42') === g[0]) + '"' + dis + '>' + g[1] + '</button>').join('') + '</span>';
+  const tgtSeg = [11, 21, 31].map(n => '<button data-act="target" data-n="' + n + '" aria-pressed="' + (o.moonTarget === n) + '"' + dis + '>' + n + '</button>').join('');
   return '<div class="lobby"><section class="card"><h2>Take a seat</h2><div class="seatgrid">' + seats +
     '<div class="sg-c">Partners sit across from each other</div></div>' +
     '<div class="row" style="margin-top:16px">' +
@@ -1324,16 +1399,18 @@ function lobbyHTML(s) {
     '</div>' +
     (S.mode === 'remote' ? '<p class="muted" style="margin-bottom:0">Everyone with the link sees this table live. Bots are played by the server, so the game keeps going even if the host closes their tab.</p>' : '') +
     (S.mode === 'remote' ? '<div class="row" style="margin-top:6px"><button class="btn small ghost" data-act="practice">Practice alone instead</button></div>' : '<div class="row" style="margin-top:6px"><button class="btn small ghost" data-act="exit">Leave practice</button></div>') +
-    '</section><section class="card"><h2>House rules</h2>' +
-    '<div class="opt"><span>Marks to win<small>A made bid scores marks for your team.</small></span><span class="seg">' + seg + '</span></div>' +
+    '</section><section class="card"><h2>Game and house rules</h2>' +
+    '<div class="opt"><span>Game<small>' + (moon ? 'Bid how many of the 7 tricks your team will take. No count dominoes.' : 'The Texas classic: bid points, count dominoes, marks.') + '</small></span>' + gameSeg + '</div>' +
+    (moon ? '<div class="opt"><span>Points to win<small>Made bids score tricks, failed bids lose the bid. Can go below zero.</small></span><span class="seg">' + tgtSeg + '</span></div>'
+      : '<div class="opt"><span>Marks to win<small>A made bid scores marks for your team.</small></span><span class="seg">' + seg + '</span></div>') +
     sw('bidHints', 'Bid suggestions', 'Shows each player a suggested bid on their turn, and a suggested trump once they win the bid. Worked out from their own dominoes only. Players can also hide it for themselves.') +
     sw('playHints', 'Play hints and explanations', 'Suggests a domino with the reason, explains each trick in plain English, and shows count points on your dominoes. Based only on a player\u2019s own dominoes. Players can hide it for themselves.') +
     sw('forceDealer', 'Dealer must bid', 'If everyone passes, the dealer bids at least 30. Off means a redeal.') +
-    sw('followMe', 'Follow me', 'Call no trump: highest end leads, doubles are high in their suit.') +
+    (moon ? '' : sw('followMe', 'Follow me', 'Call no trump: highest end leads, doubles are high in their suit.') +
     sw('nello', 'Nello', 'Bid 1 or 2 marks and lose every trick. Your partner sits out. You choose how doubles count: own suit, high or low.') +
     sw('sevens', 'Sevens', 'Bid 1 or 2 marks and win every trick. Closest total to 7 wins; no following suit.') +
     sw('splash', 'Splash', 'Hold 3+ doubles: bid 2 or 3 marks. Partner calls trump and leads. Take every trick.') +
-    sw('plunge', 'Plunge', 'Hold 4+ doubles: bid 4 or 5 marks. Partner calls trump and leads. Take every trick.') +
+    sw('plunge', 'Plunge', 'Hold 4+ doubles: bid 4 or 5 marks. Partner calls trump and leads. Take every trick.')) +
     (host ? '' : '<p class="muted" style="margin-bottom:0">Only the host can change rules.</p>') + '</section></div>';
 }
 
@@ -1377,7 +1454,7 @@ function rackHTML(s, my, sug) {
   const out = c && c.sitOut === my;
   const myTurn = s.phase === 'playing' && !s.pending && s.turn === my && !out;
   const legal = myTurn ? legalTiles(hand, s.trick, c.trump) : [];
-  const badges = aidsOn(s) && s.phase !== 'lobby' && !(c && c.bid.kind === 'nello') && !(c && c.trump && c.trump.mode === 'sevens');
+  const badges = aidsOn(s) && !moonOn(s) && s.phase !== 'lobby' && !(c && c.bid.kind === 'nello') && !(c && c.trump && c.trump.mode === 'sevens');
   const tiles = hand.map(t => {
     const ok = legal.includes(t), isSug = sug && sug.t === t;
     return '<button class="tile' + (ok ? ' playable' : (myTurn ? ' dim' : '')) + (isSug ? ' suggest' : '') + '" data-act="play" data-tile="' + t + '"' + (ok ? '' : ' disabled') + ' aria-label="' + tileName(t) + (countOf(t) && badges ? ', worth ' + countOf(t) + ' count points' : '') + (isSug ? ', suggested' : (ok ? ', playable' : '')) + '">' + tileSVG(t) +
@@ -1447,10 +1524,11 @@ function hintInfo(s, my) {
   let msg;
   if (h.pick) {
     const t = h.T ? ' with ' + esc(trumpLabel(h.T)) + ' as trump' : '';
-    const allOrNothing = h.pick.kind !== 'pts';
+    const allOrNothing = h.pick.kind !== 'pts' && h.pick.kind !== 'tricks';
     msg = (h.forced ? 'Everyone passed, so you must bid. ' : '') + 'Suggested bid: <b>' + esc(bidName(h.pick)) + '</b>. In simulated deals it was made ' + pctWord(h.p) + ' of the time' + t + '.' +
       (h.partnerSpecial && h.pick.kind === 'nello' ? ' Your partner bid ' + esc(bidLabel(s.high.bid)) + ', but Nello is still open to you.' : '') +
       (allOrNothing ? ' It is all-or-nothing: miss it and the other team scores the marks.' : '') +
+      (h.moon ? (h.pick.kind === 'shoot' ? ' Miss it and you lose 21 points.' : ' Miss it and your team loses ' + bidValue(h.pick) + ' points, while the other team still scores the tricks it takes.') : '') +
       (weighed ? ' Also weighed: ' + weighed + '.' : '');
   } else {
     msg = 'Suggested: <b>pass</b>.' + (h.lowest ? ' Even a bid of ' + esc(bidName(h.lowest.bid)) + ' was made only ' + pctWord(h.lowest.p) + ' of the time.' : '') +
@@ -1488,6 +1566,11 @@ function trumpHintInfo(s, my) {
 function bidButtons(s, my, sug) {
   const av = availableBids(s.hands[my], s.high && s.high.bid, s.opts);
   const sg = b => (sug && sameBid(b, sug)) ? ' suggest' : '';
+  if (moonOn(s)) {
+    const tr = av.filter(b => b.kind === 'tricks'), sh = av.filter(b => b.kind === 'shoot');
+    return (tr.length ? '<div class="bidrow"><span class="cap">Tricks</span>' + tr.map(b => '<button class="chip' + sg(b) + '" data-act="bid" data-kind="tricks" data-n="' + b.n + '">' + b.n + '</button>').join('') + '</div>' : '') +
+      (sh.length ? '<div class="bidrow"><span class="cap">All 7</span><button class="chip' + sg(sh[0]) + '" data-act="bid" data-kind="shoot">Shoot the moon (21)</button></div>' : '');
+  }
   const btn = b => '<button class="chip' + sg(b) + '" data-act="bid" data-kind="' + b.kind + '"' + (b.pts ? ' data-pts="' + b.pts + '"' : '') + (b.marks ? ' data-marks="' + b.marks + '"' : '') + '>' + esc(b.kind === 'pts' ? b.pts : bidLabel(b)) + '</button>';
   const pts = av.filter(b => b.kind === 'pts'), marks = av.filter(b => b.kind === 'marks');
   const spec = av.filter(b => !['pts', 'marks'].includes(b.kind));
@@ -1506,7 +1589,7 @@ function panelHTML(s, my, sug) {
     if (s.turn !== my) return wait('Waiting for ' + esc(seatName(s, s.turn)) + ' to bid\u2026');
     const forced = s.opts.forceDealer && my === s.dealer && s.bids.length === 3 && !s.high;
     const hint = hintInfo(s, my);
-    return '<div class="panel card"><p class="lead">Your bid</p>' + (s.high ? '<p>High bid: ' + esc(bidLabel(s.high.bid)) + ' by ' + esc(seatName(s, s.high.seat)) + '.</p>' : '<p>No bid yet. Bids start at 30.</p>') +
+    return '<div class="panel card"><p class="lead">Your bid</p>' + (s.high ? '<p>High bid: ' + esc(bidLabel(s.high.bid)) + ' by ' + esc(seatName(s, s.high.seat)) + '.</p>' : '<p>No bid yet. ' + (moonOn(s) ? 'Bids start at 4 tricks.' : 'Bids start at 30.') + '</p>') +
       (forced ? '<div class="note">Everyone passed. As dealer you must bid.</div>' : '') + hint.html +
       (forced ? '' : '<div class="bidrow"><span class="cap">Or</span><button class="chip pass' + (hint.pass ? ' suggest' : '') + '" data-act="bid" data-kind="pass">Pass</button></div>') +
       bidButtons(s, my, hint.sug) + '</div>';
@@ -1527,7 +1610,7 @@ function panelHTML(s, my, sug) {
       return '<button class="chip trumpchip' + sgT('suit', n) + '" data-act="trump" data-mode="suit" data-n="' + n + '">' + nm[0].toUpperCase() + nm.slice(1) + '<small>' + k + ' in hand</small></button>';
     }).join('') +
       '<button class="chip trumpchip' + sgT('doubles') + '" data-act="trump" data-mode="doubles">Doubles<small>' + hand.filter(isDbl).length + ' in hand</small></button>' +
-      (s.opts.followMe ? '<button class="chip trumpchip' + sgT('none') + '" data-act="trump" data-mode="none">Follow me<small>no trump</small></button>' : '');
+      ((s.opts.followMe || moonOn(s)) ? '<button class="chip trumpchip' + sgT('none') + '" data-act="trump" data-mode="none">' + (moonOn(s) ? 'No trump' : 'Follow me') + '<small>' + (moonOn(s) ? 'highest end leads' : 'no trump') + '</small></button>' : '');
     const partner = c.seat !== my;
     return '<div class="panel card"><p class="lead">Call trump</p><p>' + (partner ? esc(seatName(s, c.seat)) + ' bid ' + esc(bidLabel(c.bid)) + ' and is counting on you. You call trump and lead.' : 'You won the bid at ' + esc(bidLabel(c.bid)) + '. Call trump, then lead.') + '</p>' + th.html + '<div class="bidrow">' + chips + '</div></div>';
   }
@@ -1538,11 +1621,11 @@ function panelHTML(s, my, sug) {
       let why = '';
       if (aidsOn(s)) {
         const lines = explainTrick(s.trick, c.trump, i => seatName(s, i), c.bid).map(l => '<li>' + esc(l) + '</li>').join('');
-        const t = my % 2, tot = (isNello || c.trump.mode === 'sevens') ? '' : '<p class="muted" style="margin:6px 0 0">So far this hand: your team has ' + s.points[t] + ' of the 42 points, and they have ' + s.points[1 - t] + '.</p>';
+        const t = my % 2, tot = moonOn(s) ? '<p class="muted" style="margin:6px 0 0">Tricks so far: your team ' + s.tricks[t] + ', them ' + s.tricks[1 - t] + '. ' + (c.seat % 2 === t ? 'You need ' : 'They need ') + moonNeed(c.bid) + '.</p>' : (isNello || c.trump.mode === 'sevens') ? '' : '<p class="muted" style="margin:6px 0 0">So far this hand: your team has ' + s.points[t] + ' of the 42 points, and they have ' + s.points[1 - t] + '.</p>';
         why = '<ul class="why">' + lines + '</ul>' + tot;
       }
       return '<div class="panel card"><p class="lead">' + esc(seatName(s, s.trickWinner)) + ' takes the trick</p>' +
-        (isNello || c.trump.mode === 'sevens' ? '' : '<p>+' + s.trickPts + (s.trickPts === 1 ? ' point' : ' points') + ' for ' + (s.trickWinner % 2 === my % 2 ? 'your team' : 'their team') + '.</p>') + why +
+        (isNello || moonOn(s) || c.trump.mode === 'sevens' ? '' : '<p>+' + s.trickPts + (s.trickPts === 1 ? ' point' : ' points') + ' for ' + (s.trickWinner % 2 === my % 2 ? 'your team' : 'their team') + '.</p>') + why +
         '<button class="btn primary" data-act="collect">Next trick</button></div>';
     }
     if (s.turn !== my) return wait('Waiting for ' + esc(seatName(s, s.turn)) + ' to play\u2026');
@@ -1561,6 +1644,14 @@ function panelHTML(s, my, sug) {
   }
   if (s.phase === 'handover' || s.phase === 'gameover') {
     const r = s.result, d = esc(seatName(s, r.declarer));
+    if (r.moon) {
+      const me = my % 2, ot = 1 - me, dt = r.declarer % 2, sg = n => (n > 0 ? '+' : '') + n;
+      const line = d + (r.made ? ' made ' : ' was set on ') + esc(bidLabel(r.bid)) + '.';
+      const rows = '<ul class="why"><li>Us: ' + r.tricks[me] + (r.tricks[me] === 1 ? ' trick' : ' tricks') + ', score <b>' + sg(r.delta[me]) + '</b>' + (dt === me && !r.made ? ' (lost the bid)' : '') + '</li><li>Them: ' + r.tricks[ot] + (r.tricks[ot] === 1 ? ' trick' : ' tricks') + ', score <b>' + sg(r.delta[ot]) + '</b>' + (dt === ot && !r.made ? ' (lost the bid)' : '') + '</li><li>Totals: us ' + s.marks[me] + ', them ' + s.marks[ot] + '. First to ' + s.opts.moonTarget + '.</li></ul>';
+      if (s.phase === 'handover') return '<div class="panel card"><p class="lead">' + line + '</p>' + rows + '<button class="btn primary" data-act="next">Deal next hand</button></div>';
+      return '<div class="panel card"><p class="lead">' + (s.winner === me ? 'Your team wins, ' : 'Their team wins, ') + s.marks[s.winner] + ' to ' + s.marks[1 - s.winner] + '</p><p>' + line + '</p>' + rows +
+        (s.hostId === S.actor.id ? '<div class="row"><button class="btn primary" data-act="start">Play again</button><button class="btn" data-act="lobby">Back to the lobby</button></div>' : '<p>Waiting for the host to start another game.</p>') + '</div>';
+    }
     const line = d + (r.made ? ' made ' : ' was set on ') + esc(bidLabel(r.bid)) + '. ' + (r.team === my % 2 ? 'Your team' : 'Their team') + ' scores ' + r.marks + (r.marks === 1 ? ' mark.' : ' marks.');
     const breakdown = (() => {
       const me = my % 2, ot = 1 - me;
@@ -1578,7 +1669,7 @@ function panelHTML(s, my, sug) {
       return h;
     })();
     if (s.phase === 'handover') return '<div class="panel card"><p class="lead">' + line + '</p>' + breakdown + '<button class="btn primary" data-act="next">Deal next hand</button></div>';
-    const won = s.marks[my % 2] >= s.opts.marksToWin;
+    const won = s.winner != null ? s.winner === my % 2 : s.marks[my % 2] >= s.opts.marksToWin;
     return '<div class="panel card"><p class="lead">' + (won ? 'Your team wins, ' : 'Their team wins, ') + Math.max(s.marks[0], s.marks[1]) + ' to ' + Math.min(s.marks[0], s.marks[1]) + '</p><p>' + line + '</p>' + breakdown +
       (s.hostId === S.actor.id ? '<div class="row"><button class="btn primary" data-act="start">Play again</button><button class="btn" data-act="lobby">Back to the lobby</button></div>' : '<p>Waiting for the host to start another game.</p>') + '</div>';
   }
@@ -1593,24 +1684,26 @@ function sideHTML(s, base) {
     if (!won.length) return '';
     return '<details class="won" open><summary>Tricks won this hand: ' + won.length + '</summary>' + won.map(k =>
       '<div class="trk"><span class="chips-row">' + k.plays.map(p => '<span title="' + esc(seatName(s, p.seat)) + '">' + chip(p.tile, p.seat === k.winner) + '</span>').join('') +
-      '</span><em>' + esc(seatName(s, k.winner)) + ' +' + k.pts + '</em></div>').join('') + '</details>';
+      '</span><em>' + esc(seatName(s, k.winner)) + (moonOn(s) ? '' : ' +' + k.pts) + '</em></div>').join('') + '</details>';
   };
-  const row = (t) => '<div class="srow"><div class="tn"><span class="dot t' + t + '"></span>' + (t === me ? 'Us' : 'Them') + '</div><div class="num">' + s.marks[t] + '</div><div class="mem">' + memberNames(s, t) + '</div><div class="tally">' + tallySVG(s.marks[t]) + '</div>' + tricksHTML(t) + '</div>';
-  const slate = '<div class="slate"><div class="goal">First to ' + s.opts.marksToWin + ' marks</div>' + row(me) + row(other) + '</div>';
+  const moon = moonOn(s);
+  const row = (t) => '<div class="srow"><div class="tn"><span class="dot t' + t + '"></span>' + (t === me ? 'Us' : 'Them') + '</div><div class="num">' + s.marks[t] + '</div><div class="mem">' + memberNames(s, t) + '</div>' + (moon ? '' : '<div class="tally">' + tallySVG(s.marks[t]) + '</div>') + tricksHTML(t) + '</div>';
+  const slate = '<div class="slate"><div class="goal">' + (moon ? 'First to ' + s.opts.moonTarget + ' points' : 'First to ' + s.opts.marksToWin + ' marks') + '</div>' + row(me) + row(other) + '</div>';
   const c = s.contract, tot = s.points[0] + s.points[1];
   let hb = '';
   if (c) {
     const dt = c.seat % 2;
-    const need = c.bid.kind === 'pts' ? 'need ' + c.bid.pts + ' points' : c.bid.kind === 'nello' ? 'must lose every trick' : 'must win every trick';
+    const need = moon ? 'need ' + moonNeed(c.bid) + (moonNeed(c.bid) === 1 ? ' trick' : ' tricks') : c.bid.kind === 'pts' ? 'need ' + c.bid.pts + ' points' : c.bid.kind === 'nello' ? 'must lose every trick' : 'must win every trick';
     hb = '<div class="card handbox"><div class="line"><span class="k">Contract</span><b>' + esc(seatName(s, c.seat)) + ', ' + esc(bidLabel(c.bid)) + '</b></div>' +
       '<div class="line"><span class="k">Goal</span><span>' + (dt === me ? 'We' : 'They') + ' ' + need + '</span></div>' +
       (c.trump ? '<div class="line"><span class="k">Trump</span><span>' + esc(trumpName(c.trump)) + '</span></div>' : '') +
-      (s.phase === 'playing' && aidsOn(s) && !['nello', 'sevens'].includes(c.bid.kind) ? '<div class="line"><span class="k">Still to win</span><span>' + (42 - s.points[0] - s.points[1]) + ' points</span></div>' + (() => {
+      (s.phase === 'playing' && aidsOn(s) && !moon && !['nello', 'sevens'].includes(c.bid.kind) ? '<div class="line"><span class="k">Still to win</span><span>' + (42 - s.points[0] - s.points[1]) + ' points</span></div>' + (() => {
         const out = COUNT_TILES.filter(t => !(s.played || []).includes(t));
         const mine = s.hands[base] || [];
         return '<div class="line" style="align-items:flex-start"><span class="k">Count still out</span><span class="chips-row" style="flex-wrap:wrap;justify-content:flex-end">' + (out.length ? out.map(t => chipHTML(t, mine.includes(t) ? 'mine' : '')).join('') : '<span class="muted">none</span>') + '</span></div>' + (out.some(t => mine.includes(t)) ? '<div class="muted" style="font-size:12px;text-align:right">Outlined: in your hand</div>' : '');
       })() : '') +
-      (s.phase === 'playing' || s.phase === 'handover' || s.phase === 'gameover' ? '<div class="line"><span class="k">Points</span><span>Us ' + s.points[me] + ', them ' + s.points[other] + '</span></div><div class="bar" aria-hidden="true"><i class="a" style="width:' + (s.points[me] / 42 * 100) + '%"></i><i class="b" style="width:' + (s.points[other] / 42 * 100) + '%;margin-left:auto"></i></div>' : '') +
+      (moon && (s.phase === 'playing' || s.phase === 'handover' || s.phase === 'gameover') ? '<div class="line"><span class="k">Tricks</span><span>Us ' + s.tricks[me] + ', them ' + s.tricks[other] + '</span></div><div class="bar" aria-hidden="true"><i class="a" style="width:' + (s.tricks[me] / 7 * 100) + '%"></i><i class="b" style="width:' + (s.tricks[other] / 7 * 100) + '%;margin-left:auto"></i></div>' : '') +
+      (!moon && (s.phase === 'playing' || s.phase === 'handover' || s.phase === 'gameover') ? '<div class="line"><span class="k">Points</span><span>Us ' + s.points[me] + ', them ' + s.points[other] + '</span></div><div class="bar" aria-hidden="true"><i class="a" style="width:' + (s.points[me] / 42 * 100) + '%"></i><i class="b" style="width:' + (s.points[other] / 42 * 100) + '%;margin-left:auto"></i></div>' : '') +
       '</div>';
   }
   const last = s.lastTrick && s.phase === 'playing' ? '<div class="last" aria-label="Last trick">' + s.lastTrick.plays.map(p => tileSVG(p.tile)).join('') + '<span class="muted" style="font-size:12.5px">Last trick: ' + esc(seatName(s, s.lastTrick.winner)) + '</span></div>' : '';
@@ -1624,7 +1717,7 @@ function gameHTML(s) {
   const board = '<div class="board">' + plates + centerHTML(s, base) + '</div>';
   const meBar = my >= 0 ? '<div class="row" style="margin-top:12px"><span class="dot t' + (my % 2) + '"></span><b>' + esc(s.seats[my].name) + '</b><span class="muted">' + (my === s.dealer ? 'dealer' : '') + '</span></div>' : '';
   const me = base % 2;
-  const mini = '<div class="minibar"><span><span class="dot t' + me + '"></span>Us<b>' + s.marks[me] + '</b></span><span><span class="dot t' + (1 - me) + '"></span>Them<b>' + s.marks[1 - me] + '</b></span><span class="tg">First to ' + s.opts.marksToWin + '</span></div>';
+  const mini = '<div class="minibar"><span><span class="dot t' + me + '"></span>Us<b>' + s.marks[me] + '</b></span><span><span class="dot t' + (1 - me) + '"></span>Them<b>' + s.marks[1 - me] + '</b></span><span class="tg">First to ' + (moonOn(s) ? s.opts.moonTarget : s.opts.marksToWin) + '</span></div>';
   let sug = null;
   if (my >= 0 && aidsOn(s) && s.phase === 'playing' && !s.pending && s.turn === my && !(s.contract && s.contract.sitOut === my)) {
     try { sug = suggestPlay(viewFor(s, my), my); } catch (e) { sug = null; }
@@ -1640,17 +1733,19 @@ $app.addEventListener('click', e => {
   switch (d.act) {
     case 'open': dispatch({ type: 'init' }); break;
     case 'pw': { const v = (document.getElementById('pwin') || {}).value || ''; store.set('g42-pw', v); S.mode = 'connecting'; update(); wsFails = 0; connectWS(); break; }
-    case 'practice': startPractice(); break;
+    case 'practice': startPractice(d.game || '42'); break;
     case 'exit': exitPractice(); break;
     case 'sit': dispatch({ type: 'claim', seat: +d.seat, name: getName() }); break;
     case 'leave': dispatch({ type: 'leave' }); break;
     case 'bot': dispatch({ type: 'bot', seat: +d.seat, on: d.on === '1' }); break;
+    case 'game': dispatch({ type: 'opts', opts: { game: d.g } }); break;
+    case 'target': dispatch({ type: 'opts', opts: { moonTarget: +d.n } }); break;
     case 'marks': dispatch({ type: 'opts', opts: { marksToWin: +d.n } }); break;
     case 'start': dispatch({ type: 'start' }); break;
     case 'lobby': dispatch({ type: 'toLobby' }); break;
     case 'takehost': dispatch({ type: 'takeHost' }); break;
     case 'bid':
-      dispatch({ type: 'bid', seat: my, bid: d.kind === 'pass' ? null : (d.kind === 'pts' ? { kind: 'pts', pts: +d.pts } : { kind: d.kind, marks: +d.marks }) }); break;
+      dispatch({ type: 'bid', seat: my, bid: d.kind === 'pass' ? null : d.kind === 'pts' ? { kind: 'pts', pts: +d.pts } : d.kind === 'tricks' ? { kind: 'tricks', n: +d.n } : d.kind === 'shoot' ? { kind: 'shoot' } : { kind: d.kind, marks: +d.marks } }); break;
     case 'trump':
       dispatch({ type: 'trump', seat: my, trump: d.mode === 'suit' ? { mode: 'suit', n: +d.n } : d.mode === 'nello' ? { mode: 'nello', dbl: d.dbl } : { mode: d.mode } }); break;
     case 'play': dispatch({ type: 'play', seat: my, tile: d.tile }); break;
@@ -1667,10 +1762,11 @@ $app.addEventListener('change', e => {
   if (el.dataset && el.dataset.act === 'opt') dispatch({ type: 'opts', opts: { [el.dataset.key]: el.checked } });
 });
 
-function startPractice() {
+function startPractice(game) {
   S.mode = 'local'; S.actor = { id: 'local' };
   let s = reduce(null, { type: 'init' }, S.actor);
   s = reduce(s, { type: 'claim', seat: 0, name: getName() }, S.actor);
+  if (game === 'moon') s = reduce(s, { type: 'opts', opts: { game: 'moon' } }, S.actor);
   s = reduce(s, { type: 'start' }, S.actor);
   S.local = s; update();
 }
@@ -1700,6 +1796,17 @@ function cheatHTML() {
     '<h3>Suit names</h3><table class="cs-table"><tr><td>0 blanks</td><td>1 aces</td><td>2 deuces</td><td>3 treys</td></tr><tr><td>4 fours</td><td>5 fives</td><td>6 sixes</td><td></td></tr></table>' +
     '<h3>Counting drill</h3><p style="margin-top:0">How many points would the winner of each trick collect?</p><div class="drill" id="drill"></div>';
 }
+function cheatMoonHTML() {
+  const rank = ['33', '36', '35', '34', '23', '13', '03'].map(t => tileSVG(t)).join('<span class="gt">&gt;</span>');
+  return '<h2>Cheat sheet: Shoot the Moon</h2>' +
+    '<h3>The idea</h3><p>Each hand has 7 tricks, and <b>every trick is worth 1 point</b>. There are no count dominoes. You bid how many tricks your team will take.</p>' +
+    '<h3>Bidding</h3><p>Everyone bids once, starting left of the dealer. Bids are <b>4, 5, 6 or 7 tricks</b>, or <b>Shoot the moon</b>: win all 7 tricks for 21 points. Each bid must beat the one before. The winner names trump and leads.</p>' +
+    '<h3>Scoring</h3><ul style="margin:4px 0;padding-left:20px"><li><b>Bid made:</b> the bidding team scores the tricks it won (the moon scores 21).</li><li><b>Bid missed:</b> the bidding team <b>loses</b> the bid (4 to 7 points, or 21). Scores can go below zero.</li><li>The other team <b>always</b> scores the tricks it wins.</li><li>First team to the target (21 by default) wins. If both pass it on the same hand, the bidders win.</li></ul>' +
+    '<h3>Who wins a trick</h3><ol style="margin:4px 0;padding-left:20px"><li>The domino led sets the suit by its <b>higher end</b> (a double sets its own number).</li><li>Follow suit if you can. <b>Either end</b> counts.</li><li>A <b>trump</b> beats everything else. Otherwise the highest of the led suit wins.</li></ol>' +
+    '<p style="margin-bottom:2px">Inside a suit the double is highest, then dominoes rank by their <b>other end</b>. Threes, high to low:</p><div class="cs-rank">' + rank + '</div>' +
+    '<h3>Trump</h3><p>Pick a number (0 to 6), doubles, or no trump. A domino with the trump number on either end is a trump and follows nothing but trump. The double of the trump number is the top trump.</p>' +
+    '<h3>Suit names</h3><table class="cs-table"><tr><td>0 blanks</td><td>1 aces</td><td>2 deuces</td><td>3 treys</td></tr><tr><td>4 fours</td><td>5 fives</td><td>6 sixes</td><td></td></tr></table>';
+}
 const drill = { n: 0, score: 0, cur: null, picked: null };
 function drillNew() {
   const shuffled = a => a.slice().sort(() => Math.random() - 0.5);
@@ -1720,7 +1827,7 @@ function drillHTML() {
 }
 function drillRender() { const d = document.getElementById('drill'); if (d) d.innerHTML = drillHTML(); }
 document.getElementById('cheatBtn').addEventListener('click', () => {
-  if (!csBody.innerHTML) csBody.innerHTML = cheatHTML();
+  csBody.innerHTML = moonOn(cur()) ? cheatMoonHTML() : cheatHTML();
   drill.n = 0; drill.score = 0; drillNew(); drillRender();
   csDlg.showModal();
 });

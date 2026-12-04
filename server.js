@@ -89,7 +89,7 @@ function json(res, code, obj) { res.writeHead(code, { 'content-type': 'applicati
 
 const server = http.createServer((req, res) => {
   const u = new URL(req.url || '/', 'http://x'), p = u.pathname, q = u.searchParams;
-  if (p === '/healthz') { json(res, 200, { ok: true, build: BUILD, uptimeSeconds: Math.round(process.uptime()), connected: clients.size, phase: state && state.phase }); return; }
+  if (p === '/healthz') { json(res, 200, { ok: true, build: BUILD, uptimeSeconds: Math.round(process.uptime()), connected: clients.size, phase: state && state.phase, game: state && state.opts && state.opts.game }); return; }
   if (p === '/robots.txt') { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('User-agent: *\nDisallow: /\n'); return; }
   if (p === '/auth') { passwordOk(q.get('pw') || '') ? json(res, 200, { ok: true, build: BUILD }) : json(res, 401, { ok: false }); return; }
 

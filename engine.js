@@ -64,13 +64,17 @@ function legalTiles(hand, trick, tr) {
 const suitOf = ledSuit;
 
 /* ---- bids ---- */
-const bidValue = b => b.kind === 'pts' ? b.pts : b.marks * 42;
+const bidValue = b => b.kind === 'pts' ? b.pts : b.kind === 'tricks' ? b.n : b.kind === 'shoot' ? 21 : b.marks * 42;   // Moon: tricks 4-7, or the moon (21)
+const isMoon = o => !!o && o.game === 'moon';
+const moonNeed = b => b.kind === 'shoot' ? 7 : b.n;           // tricks a Moon bid promises
 const bidMarks = b => b.kind === 'pts' ? 1 : b.marks;
-const sameBid = (x, y) => x && y && x.kind === y.kind && x.pts === y.pts && x.marks === y.marks;
+const sameBid = (x, y) => x && y && x.kind === y.kind && x.pts === y.pts && x.marks === y.marks && x.n === y.n;
 function bidLabel(b) {
   const m = n => n + (n === 1 ? ' mark' : ' marks');
   switch (b.kind) {
     case 'pts': return '' + b.pts;
+    case 'tricks': return b.n + ' tricks';
+    case 'shoot': return 'Shoot the moon';
     case 'marks': return m(b.marks);
     case 'nello': return 'Nello, ' + m(b.marks);
     case 'sevens': return 'Sevens, ' + m(b.marks);
@@ -80,6 +84,11 @@ function bidLabel(b) {
   return '?';
 }
 function availableBids(hand, high, opts) {
+  if (isMoon(opts)) {
+    const fl = high ? bidValue(high) : 3, o = [4, 5, 6, 7].map(n => ({ kind: 'tricks', n }));
+    o.push({ kind: 'shoot' });
+    return o.filter(b => bidValue(b) > fl);
+  }
   const floor = high ? bidValue(high) : 29;
   const out = [];
   for (let p = 30; p <= 41; p++) out.push({ kind: 'pts', pts: p });
@@ -106,14 +115,14 @@ function trumpLabel(tr) {
 }
 
 /* ---- table state ---- */
-const DEFAULT_OPTS = { marksToWin: 7, bidHints: true, playHints: true, forceDealer: true, nello: true, splash: true, plunge: true, followMe: true, sevens: true };
+const DEFAULT_OPTS = { game: '42', moonTarget: 21, marksToWin: 7, bidHints: true, playHints: true, forceDealer: true, nello: true, splash: true, plunge: true, followMe: true, sevens: true };
 function newTable(hostId) {
   return {
     v: 0, phase: 'lobby', hostId, opts: Object.assign({}, DEFAULT_OPTS),
     seats: [0, 1, 2, 3].map(() => ({ id: null, name: '', bot: false })),
     marks: [0, 0], handNo: 0, dealer: 0, turn: 0, hands: {}, bids: [], high: null,
     contract: null, trick: [], trickNo: 0, pending: false, trickWinner: -1, trickPts: 0,
-    points: [0, 0], tricks: [0, 0], played: [], taken: [], lastTrick: null, result: null, log: []
+    points: [0, 0], tricks: [0, 0], played: [], taken: [], lastTrick: null, result: null, winner: null, log: []
   };
 }
 const seatName = (s, i) => (s.seats[i] && s.seats[i].name) || ('Seat ' + (i + 1));
@@ -218,7 +227,11 @@ function reduce(state, action, actor) {
     case 'opts': {
       need(isHost && s.phase === 'lobby', 'Only the host can change rules');
       const o = action.opts || {};
-      for (const k of Object.keys(DEFAULT_OPTS)) if (k in o) s.opts[k] = k === 'marksToWin' ? Math.max(1, Math.min(10, o[k] | 0)) : !!o[k];
+      for (const k of Object.keys(DEFAULT_OPTS)) if (k in o) {
+        if (k === 'game') { need(o[k] === '42' || o[k] === 'moon', 'Unknown game'); s.opts.game = o[k]; }
+        else if (k === 'moonTarget') s.opts.moonTarget = [11, 21, 31].includes(o[k] | 0) ? o[k] | 0 : 21;
+        else s.opts[k] = k === 'marksToWin' ? Math.max(1, Math.min(10, o[k] | 0)) : !!o[k];
+      }
       break;
     }
     case 'takeHost': {
@@ -227,14 +240,14 @@ function reduce(state, action, actor) {
     }
     case 'toLobby': {
       need(isHost, 'Only the host can do that');
-      s.phase = 'lobby'; s.marks = [0, 0]; s.handNo = 0; s.contract = null; s.result = null; s.trick = []; s.hands = {};
+      s.phase = 'lobby'; s.marks = [0, 0]; s.handNo = 0; s.contract = null; s.result = null; s.winner = null; s.trick = []; s.hands = {};
       break;
     }
     case 'start': {
       need(isHost && (s.phase === 'lobby' || s.phase === 'gameover'), 'Only the host can start');
       need(s.seats.some(p => p.id && !p.bot), 'Need at least one person seated');
       s.seats = s.seats.map((p, i) => p.id ? p : { id: 'bot' + i, name: BOT_NAMES[i], bot: true });
-      s.marks = [0, 0]; s.handNo = 0; s.log = [];
+      s.marks = [0, 0]; s.handNo = 0; s.log = []; s.winner = null;
       s.dealer = Math.floor(Math.random() * 4);
       startHand(s);
       break;
@@ -271,7 +284,7 @@ function reduce(state, action, actor) {
         startPlay(s, action.seat);
         break;
       }
-      const ok = t && ((t.mode === 'suit' && Number.isInteger(t.n) && t.n >= 0 && t.n <= 6) || t.mode === 'doubles' || (t.mode === 'none' && s.opts.followMe));
+      const ok = t && ((t.mode === 'suit' && Number.isInteger(t.n) && t.n >= 0 && t.n <= 6) || t.mode === 'doubles' || (t.mode === 'none' && (s.opts.followMe || isMoon(s.opts))));
       need(ok, 'Invalid trump');
       s.contract.trump = t.mode === 'suit' ? { mode: 'suit', n: t.n } : { mode: t.mode };
       say(s, seatName(s, action.seat) + ' calls ' + trumpLabel(s.contract.trump) + '.');
@@ -291,7 +304,7 @@ function reduce(state, action, actor) {
       const active = s.contract.sitOut == null ? 4 : 3;
       if (s.trick.length === active) {
         const w = trickWinner(s.trick, tr);
-        const pts = 1 + s.trick.reduce((a, p) => a + countOf(p.tile), 0);
+        const pts = isMoon(s.opts) ? 1 : 1 + s.trick.reduce((a, p) => a + countOf(p.tile), 0);
         s.pending = true; s.trickWinner = w; s.trickPts = pts;
         s.points[team(w)] += pts; s.tricks[team(w)]++;
         say(s, seatName(s, w) + ' takes the trick (+' + pts + ').');
@@ -305,6 +318,21 @@ function reduce(state, action, actor) {
       s.lastTrick = { plays: s.trick, winner: w, pts: s.trickPts };
       s.taken = (s.taken || []).concat([{ plays: s.trick, winner: w, pts: s.trickPts }]);   // the hand's trick history, shown on the score card
       s.trick = []; s.pending = false;
+      if (isMoon(s.opts)) {   // Moon: every trick is played; bidders score their tricks if they made the bid, lose the bid if not; the others score their tricks
+        if (s.tricks[0] + s.tricks[1] < 7) { s.trickNo++; s.turn = w; break; }
+        s.taken = [];
+        const c = s.contract, dt = team(c.seat), ot = 1 - dt, made = s.tricks[dt] >= moonNeed(c.bid);
+        const delta = [0, 0];
+        delta[dt] = made ? (c.bid.kind === 'shoot' ? 21 : s.tricks[dt]) : -bidValue(c.bid);
+        delta[ot] = s.tricks[ot];
+        s.marks[0] += delta[0]; s.marks[1] += delta[1];
+        const T = s.opts.moonTarget || 21, hit = [s.marks[0] >= T, s.marks[1] >= T];
+        const winner = hit[0] && hit[1] ? dt : hit[0] ? 0 : hit[1] ? 1 : null;
+        s.result = { moon: true, played: 7, made, declarer: c.seat, bid: c.bid, trump: c.trump, team: dt, delta, points: s.tricks.slice(), tricks: s.tricks.slice(), winner };
+        say(s, seatName(s, c.seat) + (made ? ' makes ' : ' is set on ') + bidLabel(c.bid) + '. Scores: team 1 ' + (delta[0] >= 0 ? '+' : '') + delta[0] + ', team 2 ' + (delta[1] >= 0 ? '+' : '') + delta[1] + '.');
+        if (winner != null) { s.winner = winner; s.phase = 'gameover'; } else s.phase = 'handover';
+        break;
+      }
       const o = outcome(s);
       if (o.done) {
         s.taken = [];   // hand over: the history goes away
@@ -313,6 +341,7 @@ function reduce(state, action, actor) {
         s.result = { played: s.tricks[0] + s.tricks[1], made: o.made, declarer: c.seat, bid: c.bid, trump: c.trump, team: wt, marks: m, points: s.points.slice(), tricks: s.tricks.slice() };
         say(s, seatName(s, c.seat) + (o.made ? ' makes ' : ' is set on ') + bidLabel(c.bid) + '. Team ' + (wt + 1) + ' +' + m + '.');
         s.phase = s.marks[wt] >= s.opts.marksToWin ? 'gameover' : 'handover';
+        if (s.phase === 'gameover') { s.winner = wt; s.result.winner = wt; }
       } else { s.trickNo++; s.turn = w; }
       break;
     }
@@ -345,6 +374,7 @@ function currentWinner(trick, tr) { const w = trickWinner(trick, tr); return tri
 function decide(c) {
   const { hand, trick, tr, seat, declarer, kind, played, active } = c;
   const legal = legalTiles(hand, trick, tr);
+  const cnt = t => kind === 'moon' ? 0 : countOf(t);   // Moon has no count dominoes
   const pick = (t, w) => ({ t, w });
   if (legal.length === 1) return pick(legal[0], 'only');
   const myTeam = seat % 2, attacking = myTeam === declarer % 2;
@@ -367,7 +397,7 @@ function decide(c) {
   const seen = new Set(hand);
   played.forEach(t => seen.add(t)); trick.forEach(p => seen.add(p.tile));
   const unseen = ALL.filter(t => !seen.has(t));
-  const dump = t => -(countOf(t) * 100 + powerOf(t, tr));
+  const dump = t => -(cnt(t) * 100 + powerOf(t, tr));
   if (!trick.length) {
     if ((tr.mode === 'suit' || tr.mode === 'doubles') && attacking) {
       const trumps = hand.filter(t => isTrumpTile(t, tr));
@@ -378,16 +408,16 @@ function decide(c) {
       }
     }
     const bosses = legal.filter(t => !isTrumpTile(t, tr) && isBossLead(t, unseen, tr));
-    if (bosses.length) return pick(best(bosses, t => countOf(t) * 10 + powerOf(t, tr) / 10), 'lead-boss');
+    if (bosses.length) return pick(best(bosses, t => cnt(t) * 10 + powerOf(t, tr) / 10), 'lead-boss');
     const tb = legal.filter(t => isBossLead(t, unseen, tr));
-    if (tb.length && attacking) return pick(best(tb, t => countOf(t)), 'lead-boss-trump');
+    if (tb.length && attacking) return pick(best(tb, t => cnt(t)), 'lead-boss-trump');
     return pick(best(legal, dump), 'lead-low');
   }
   const cur = currentWinner(trick, tr);
   if (cur.seat % 2 === myTeam) {
     const last = trick.length === active - 1;
     const safe = last || !unseen.some(u => trickWinner(trick.concat([{ seat: -1, tile: u }]), tr) === -1);
-    return safe ? pick(best(legal, t => countOf(t) * 100 - powerOf(t, tr)), last ? 'feed-last' : 'feed-safe') : pick(best(legal, dump), 'partner-dump');
+    return safe ? pick(best(legal, t => cnt(t) * 100 - powerOf(t, tr)), last ? 'feed-last' : 'feed-safe') : pick(best(legal, dump), 'partner-dump');
   }
   const winners = legal.filter(t => trickWinner(trick.concat([{ seat, tile: t }]), tr) === seat);
   if (winners.length) return pick(best(winners, t => -powerOf(t, tr)), 'cheapest-win');
@@ -402,7 +432,7 @@ function suggestPlay(s, seat) {
   const c = s.contract;
   return decide({
     hand: s.hands[seat], trick: s.trick, tr: c.trump, seat, declarer: c.seat,
-    kind: c.bid.kind === 'nello' ? 'nello' : 'reg', played: new Set(s.played), active: c.sitOut == null ? 4 : 3
+    kind: c.bid.kind === 'nello' ? 'nello' : isMoon(s.opts) ? 'moon' : 'reg', played: new Set(s.played), active: c.sitOut == null ? 4 : 3
   });
 }
 
@@ -412,7 +442,7 @@ function explainTrick(plays, tr, nm, bid) {
   const lead = plays[0], led = ledSuit(lead.tile, tr), cnt = plays.filter(p => countOf(p.tile) > 0);
   const F = (led !== TR && led !== 7) ? led : undefined;                 // the suit being played
   const N = t => nameWith(t, isTrumpTile(t, tr) && tr.mode === 'suit' ? tr.n : F);   // trumps are named from the trump number
-  const nelloOrPts = bid && bid.kind === 'nello' ? 'nello' : 'pts';
+  const nelloOrPts = bid && (bid.kind === 'nello' || bid.kind === 'tricks' || bid.kind === 'shoot') ? 'nello' : 'pts';   // no points line for nello or Moon
   if (tr.mode === 'sevens') {
     out.push('Sevens has no suits. The domino whose spots add closest to 7 wins, and a tie goes to whoever played first.');
     out.push(plays.map(p => nm(p.seat) + ' played ' + N(p.tile) + ' (total ' + pipsOf(p.tile) + ', ' + sevenDist(p.tile) + ' away)').join('; ') + '.');
@@ -563,7 +593,37 @@ const BOT_THR = { marks: 0.85, nello: 0.9, sevens: 0.88, splash: 0.85, plunge: 0
 // All-or-nothing bids win you the marks if made and hand them to the other team if missed, so they only pay when you are better than even.
 // 0.75 leaves a margin for the simulations being a little optimistic. Every all-or-nothing bid gets the same bar.
 const HINT_THR = { marks: 0.75, nello: 0.75, sevens: 0.75, splash: 0.75, plunge: 0.75 };
+/* ---- Shoot the Moon: bids are tricks, so everything is "how many tricks does my side take?" ---- */
+function evalMoon(hand, seat, N) {
+  const worlds = []; for (let i = 0; i < N; i++) worlds.push(sampleHands(hand, seat));
+  return trumpOptions({ followMe: true }).map(T => ({ T, arr: worlds.map(w => simulate(w, T, seat, null, seat, 'moon').tricks[seat % 2]) }));
+}
+const MOON_THR = { 4: 0.6, 5: 0.66, 6: 0.74, 7: 0.8 };
+function moonChance(res, b) {
+  const need = moonNeed(b); let bp = -1, bT = null, bm = 0;
+  for (const { T, arr } of res) {
+    const p = arr.filter(x => x >= need).length / arr.length, m = arr.reduce((a, x) => a + x, 0) / arr.length;
+    if (p > bp || (p === bp && m > bm)) { bp = p; bT = T; bm = m; }
+  }
+  return { p: bp, T: bT };
+}
+function analyzeMoonBid(s, seat, mode) {
+  const hint = mode === 'hint', hand = s.hands[seat];
+  const avail = availableBids(hand, s.high && s.high.bid, s.opts);
+  const forced = !!(s.opts.forceDealer && seat === s.dealer && s.bids.length === 3 && !s.high);
+  const partnerHigh = !!(s.high && s.high.seat === (seat + 2) % 4);
+  const res = evalMoon(hand, seat, 60);
+  const thr = b => (b.kind === 'shoot' ? (hint ? 0.75 : 0.88) : MOON_THR[b.n]) + (partnerHigh ? 0.12 : 0);
+  let pick = null;
+  for (const b of avail.slice().sort((x, y) => bidValue(y) - bidValue(x))) if (moonChance(res, b).p >= thr(b)) { pick = b; break; }
+  if (!pick && forced) pick = avail[0];
+  const lowest = avail[0] || null;
+  const out = { pick, forced, partnerHigh, partnerSpecial: false, moon: true, lowest: lowest && Object.assign({ bid: lowest }, moonChance(res, lowest)), considered: [] };
+  if (pick) Object.assign(out, moonChance(res, pick));
+  return out;
+}
 function analyzeBid(s, seat, mode) {
+  if (isMoon(s.opts)) return analyzeMoonBid(s, seat, mode);
   const hint = mode === 'hint';
   const hand = s.hands[seat];
   const avail = availableBids(hand, s.high && s.high.bid, s.opts);
@@ -609,6 +669,7 @@ function analyzeBid(s, seat, mode) {
 const botBid = (s, seat) => analyzeBid(s, seat).pick;
 function botTrump(s, seat) {
   const b = s.contract.bid;
+  if (isMoon(s.opts)) return moonChance(evalMoon(s.hands[seat], seat, 60), b).T;
   if (b.kind === 'nello') {
     const hand = s.hands[seat], partner = (seat + 2) % 4, sc = { suit: 0, high: 0, low: 0 };
     for (let i = 0; i < 60; i++) {
@@ -624,6 +685,11 @@ function botTrump(s, seat) {
 /* Suggests trump for the seat that has to call it. Reads only that seat's own hand and the (public) contract. */
 function analyzeTrump(s, seat) {
   const hand = s.hands[seat], c = s.contract, b = c.bid;
+  if (isMoon(s.opts)) {
+    const need = moonNeed(b);
+    const options = evalMoon(hand, seat, 80).map(({ T, arr }) => ({ T, p: arr.filter(x => x >= need).length / arr.length, mean: arr.reduce((a, x) => a + x, 0) / arr.length })).sort((x, y) => (y.p - x.p) || (y.mean - x.mean));
+    return { kind: 'reg', options, best: options[0].T };
+  }
   if (b.kind === 'nello') {
     const partner = (seat + 2) % 4, sc = { suit: 0, high: 0, low: 0 }, N = 80;
     for (let i = 0; i < N; i++) {
@@ -659,7 +725,7 @@ function botPlay(s, seat) {
   const c = s.contract;
   return pickTile({
     hand: s.hands[seat], trick: s.trick, tr: c.trump, seat, declarer: c.seat,
-    kind: c.bid.kind === 'nello' ? 'nello' : 'reg', played: new Set(s.played), active: c.sitOut == null ? 4 : 3
+    kind: c.bid.kind === 'nello' ? 'nello' : isMoon(s.opts) ? 'moon' : 'reg', played: new Set(s.played), active: c.sitOut == null ? 4 : 3
   });
 }
 function pendingBotAction(s) {
@@ -670,4 +736,4 @@ function pendingBotAction(s) {
   return null;
 }
 
-if (typeof module !== 'undefined') module.exports = { withSeed, analyzeTrump, viewFor, chooseSplashTrump, sampleForPartner, nameWith, decide, suggestPlay, explainTrick, tileName, analyzeBid, ledSuit, follows, rankIn, isTrumpTile, botBid, botTrump, seatOfId, ALL, TR, SUIT_NAMES, lo, hi, isDbl, pipsOf, countOf, suitOf, trickWinner, legalTiles, availableBids, bidValue, bidLabel, reduce, newTable, pendingBotAction, simulate, sampleHands, team, outcome, DEFAULT_OPTS };
+if (typeof module !== 'undefined') module.exports = { withSeed, analyzeTrump, viewFor, chooseSplashTrump, sampleForPartner, nameWith, decide, suggestPlay, explainTrick, tileName, analyzeBid, ledSuit, follows, rankIn, isTrumpTile, botBid, botTrump, seatOfId, ALL, TR, SUIT_NAMES, lo, hi, isDbl, pipsOf, countOf, suitOf, trickWinner, legalTiles, availableBids, bidValue, bidLabel, reduce, newTable, pendingBotAction, simulate, sampleHands, team, outcome, DEFAULT_OPTS, isMoon, moonNeed };
